@@ -233,7 +233,7 @@ public class ReaderExportArchiveTests
             Month = Sep, Parts = 1, Rows = rows.Length, SoldRows = 4, PartSha256 = new List<string> { block.Sha256() },
             Source = ArchivedAuctionBlock.SourceMariaDb, VerifiedAt = SepStart.AddMonths(2),
         }));
-        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, lookup, NullLogger.Instance), _ => Task.FromResult(new HashSet<int> { Sep }));
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, lookup, NullLogger.Instance), null, _ => Task.FromResult(new HashSet<int> { Sep }));
 
         Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new Dictionary<int, bool> { [Sep] = true }));
         var read = new List<SaveAuction>();
@@ -262,7 +262,7 @@ public class ReaderExportArchiveTests
             Month = Sep, Parts = 1, Rows = 1, SoldRows = 1, PartSha256 = new List<string> { block.Sha256() },
             Source = ArchivedAuctionBlock.SourceMariaDb, VerifiedAt = SepStart.AddMonths(2),
         }));
-        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), _ => Task.FromResult(new HashSet<int>()));
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), null, _ => Task.FromResult(new HashSet<int>()));
 
         Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new Dictionary<int, bool> { [Sep] = false }), "MariaDB parts without scylla_at are not complete");
         var read = new List<SaveAuction>();
@@ -284,8 +284,26 @@ public class ReaderExportArchiveTests
             Month = Sep, Parts = 1, Rows = 1, SoldRows = 1, PartSha256 = new List<string> { "x" }, Source = source, VerifiedAt = SepStart,
         }));
         var merged = scyllaAt ? new HashSet<int> { Sep } : new HashSet<int>();
-        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), _ => Task.FromResult(merged));
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), null, _ => Task.FromResult(merged));
         Assert.That((await archive.ArchivedMonthsAsync(Tag, default))[Sep], Is.EqualTo(complete));
+    }
+
+    [TestCase(202103, false)]
+    [TestCase(202104, true)]
+    [TestCase(201906, true)]
+    public async Task OnlyMonthsOfTheSweepRangeWaitForTheirScyllaRows(int month, bool complete)
+    {
+        var store = new InMemoryAuctionBlobStore();
+        await store.WriteIndexAsync(new ArchivedTagIndex { Tag = Tag }.Upsert(new ArchivedMonthEntry
+        {
+            Month = month, Parts = 1, Rows = 1, SoldRows = 1, PartSha256 = new List<string> { "x" }, Source = "mariadb", VerifiedAt = SepStart,
+        }));
+        var lookups = 0;
+        var sweep = new ScyllaArchiveOptions { OldestMonth = 201907, NewestMonth = 202103 };
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), sweep,
+            _ => { lookups++; return Task.FromResult(new HashSet<int>()); });
+        Assert.That((await archive.ArchivedMonthsAsync(Tag, default))[month], Is.EqualTo(complete));
+        Assert.That(lookups, Is.EqualTo(complete ? 0 : 1), "MariaDB is only asked when a month may still lack Scylla rows");
     }
 
     [Test]

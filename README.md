@@ -96,8 +96,9 @@ Each file contains an array of `PlayerParticipationEntry`:
 
 `ExportService` runs one export at a time, taking next the user whose last export started longest ago (`ExportQueue`). It reads the sold
 auctions of a tag month by month, newest first, from 2019-01 on. A month the archive v2 has (`GetMonthsAsync`) is read from the archive
-(R2 blocks through `ArchivedAuctionReader`). If that month came from MariaDB only and phase 2 has not merged its Scylla rows yet (the
-sentinel row of `archived_months` has no `ScyllaAt`), the Scylla rows the archive lacks are added, matched by uuid. Any other month (the
+(R2 blocks through `ArchivedAuctionReader`). Only a month of the sweep's range (`ARCHIVE:OLDEST_MONTH`..`NEWEST_MONTH`) that came from MariaDB
+alone and whose Scylla rows phase 2 has not merged yet (the sentinel row of `archived_months` has no `ScyllaAt`) also gets the Scylla
+rows the archive lacks, matched by uuid; every other archived month is read from R2 alone. Any other month (the
 live window) is read from Scylla. Opted-out players are masked on both paths (`ScyllaService.ReadRow`). A failing month fails the job
 instead of being left out. Rows are filtered with the item filters,
 the optional `Users` (seller or any bidder) and the `UniqueItems` flag (only the last matching sale of each item uid), and written as CSV into a

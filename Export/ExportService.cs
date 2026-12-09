@@ -1,3 +1,4 @@
+using Coflnet.Sky.Auctions.Archive;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -84,7 +85,7 @@ public class ExportService : BackgroundService
         this.s3 = s3;
         this.logger = logger;
 
-        archive = archiveReader != null && archiveReader.IsEnabled ? new ReaderExportArchive(archiveReader) : null;
+        archive = archiveReader != null && archiveReader.IsEnabled ? new ReaderExportArchive(archiveReader, ScyllaArchiveOptions.From(config)) : null;
         if (archive == null)
             logger.LogWarning("Archive v2 reader is not available: exports read every month from Scylla");
         live = new ScyllaExportLive(queryService);

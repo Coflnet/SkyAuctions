@@ -1,3 +1,4 @@
+using Coflnet.Sky.Auctions.Archive;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -134,12 +135,19 @@ public class ReaderExportArchive : IExportArchive
 {
     private readonly ArchivedAuctionReader reader;
     private readonly Func<CancellationToken, Task<HashSet<int>>> scyllaMergedMonths;
+    private readonly int sweepOldest;
+    private readonly int sweepNewest;
 
     /// <param name="reader">The core reader.</param>
+    /// <param name="sweep">The months the Scylla sweep (phase 2) covers; only there can Scylla hold rows the archive lacks.
+    /// Default: <see cref="ScyllaArchiveOptions"/> defaults.</param>
     /// <param name="scyllaMergedMonths">Months (<c>yyyyMM</c>) whose sentinel has <c>scylla_at</c>; default: read from <c>archived_months</c>.</param>
-    public ReaderExportArchive(ArchivedAuctionReader reader, Func<CancellationToken, Task<HashSet<int>>> scyllaMergedMonths = null)
+    public ReaderExportArchive(ArchivedAuctionReader reader, ScyllaArchiveOptions sweep = null, Func<CancellationToken, Task<HashSet<int>>> scyllaMergedMonths = null)
     {
         this.reader = reader ?? throw new ArgumentNullException(nameof(reader));
+        sweep ??= new ScyllaArchiveOptions();
+        sweepOldest = sweep.OldestMonth;
+        sweepNewest = sweep.NewestMonth;
         this.scyllaMergedMonths = scyllaMergedMonths ?? ReadScyllaMergedMonthsAsync;
     }
 
@@ -150,9 +158,18 @@ public class ReaderExportArchive : IExportArchive
         var archived = months.Where(m => m.Parts > 0).ToList();
         if (archived.Count == 0)
             return new Dictionary<int, bool>();
+        if (!archived.Any(m => NeedsScyllaMerge(m.Month, m.Source)))
+            return archived.ToDictionary(m => m.Month, _ => true);
         var merged = await scyllaMergedMonths(ct).ConfigureAwait(false) ?? new HashSet<int>();
-        return archived.ToDictionary(m => m.Month, m => IsScyllaSource(m.Source) || merged.Contains(m.Month));
+        return archived.ToDictionary(m => m.Month, m => !NeedsScyllaMerge(m.Month, m.Source) || merged.Contains(m.Month));
     }
+
+    /// <summary>
+    /// Whether Scylla may hold rows of the tag-month that the archive lacks: only a month of the sweep's range whose parts came from
+    /// MariaDB alone, until SkyIndexer sets <c>scylla_at</c>. Outside the range MariaDB has every auction, so the archive is complete.
+    /// </summary>
+    private bool NeedsScyllaMerge(int month, string source)
+        => month >= sweepOldest && month <= sweepNewest && !IsScyllaSource(source);
 
     /// <summary>A tag-month whose parts already came from Scylla had its Scylla rows merged.</summary>
     internal static bool IsScyllaSource(string source)
