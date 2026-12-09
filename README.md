@@ -94,10 +94,13 @@ Each file contains an array of `PlayerParticipationEntry`:
 
 ### Item Archive Export (`/export/jobs`)
 
-`ExportService` runs one export at a time. It reads the sold auctions of a tag month by month, newest first: a month the archive v2
-has (`GetMonthsAsync`) is read only from the archive (R2 blocks through `ArchivedAuctionReader`, opted-out players masked), any other
-month (the live window) from Scylla. A failing month fails the job instead of being left out. Rows are filtered with the item filters,
-the optional `Users` (seller or any bidder) and the `UniqueItems` flag (only the newest sale of each item uid), and written as CSV into a
+`ExportService` runs one export at a time, taking next the user whose last export started longest ago (`ExportQueue`). It reads the sold
+auctions of a tag month by month, newest first, from 2019-01 on. A month the archive v2 has (`GetMonthsAsync`) is read from the archive
+(R2 blocks through `ArchivedAuctionReader`). If that month came from MariaDB only and phase 2 has not merged its Scylla rows yet (the
+sentinel row of `archived_months` has no `ScyllaAt`), the Scylla rows the archive lacks are added, matched by uuid. Any other month (the
+live window) is read from Scylla. Opted-out players are masked on both paths (`ScyllaService.ReadRow`). A failing month fails the job
+instead of being left out. Rows are filtered with the item filters,
+the optional `Users` (seller or any bidder) and the `UniqueItems` flag (only the last matching sale of each item uid), and written as CSV into a
 multipart upload (`MultipartUploadStream`, `S3:ExportPartSizeBytes`, default 16 MiB, equal part sizes as R2 needs), so memory holds one part.
 
 #### Request
@@ -119,12 +122,14 @@ Content-Type: application/json
 }
 ```
 
-- `Start`/`End` may instead come from the `EndAfter`/`EndBefore` filters (unix seconds). The range is read as [Start, End).
+- `Start`/`End` may instead come from the `EndAfter`/`EndBefore` filters (unix seconds). The range is read as (Start, End], like the
+  other sold queries. Filters and columns are checked when the export is requested (`invalid_filter`, `invalid_column`).
 - `Columns`: column names (`uuid, itemTag, itemName, highestBidAmount, bin, startedAt, endedAt, sellerUuid, highestBidderUuid, itemUid` by
   default), or `["full"]` for full auctions (like the bazaar's full order book): every bid, enchantments, flattened nbt, coop, profile and the
   item bytes as base64 (`ExportCsvWriter.FullColumns`).
 - A user may have exports of weight 4 waiting or running (a full export weighs 2), otherwise `too_many_exports`.
-- `DiscordWebhookUrl` is optional and must be a `https://discord.com/api/webhooks/...` url (`invalid_webhook`); nothing else is called.
+- `DiscordWebhookUrl` is optional and must be a `https://discord.com/api/webhooks/...` url (also
+  `discordapp.com`, `ptb.`/`canary.` and versioned `/api/v10/webhooks/...`) (`invalid_webhook`); nothing else is called.
 
 #### Files, links and expiry
 
@@ -133,8 +138,10 @@ Content-Type: application/json
 - `GET /export/jobs/{email}` returns the jobs newest first. A `Done` job carries a `SignedUrl` signed on that read for the time left until
   `SignedUrlExpiresAt` = completion + 7 days (the SigV4 maximum); the link is never stored. After that it is null.
 - Files are deleted hourly once their key day is 9 days old (also the older `exports/{email}/{day}/` keys).
-- After a restart, pending jobs are queued again and a job that was running is run once more (`EXPORT:RecoveryDelaySeconds`, default 120,
-  waits out the old pod of a rolling update); interrupted a second time it fails.
+- Jobs are stored for 30 days (Cassandra TTL). `POST /export/jobs/{email}/{jobId}/abort` stops a waiting or running job.
+- After a restart, a job that was running is run once more after `EXPORT:RecoveryDelaySeconds` (default 300, waits out the old pod of a
+  rolling update); interrupted a second time it fails. Pending jobs are picked up every 5 minutes, so jobs requested on another pod are
+  not lost; a job is read again right before it starts and skipped if another pod has started it meanwhile.
 
 ### Programmatic Player Auction Retrieval
 

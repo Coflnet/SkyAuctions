@@ -6,14 +6,18 @@ using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Core.Archive;
+using Microsoft.EntityFrameworkCore;
 
 namespace Coflnet.Sky.Auctions.Services;
 
 /// <summary>The auction archive v2 as an export reads it.</summary>
 public interface IExportArchive
 {
-    /// <summary>The archived months (<c>yyyyMM</c>) of a tag; empty when the tag has none.</summary>
-    Task<IReadOnlyCollection<int>> ArchivedMonthsAsync(string tag, CancellationToken ct);
+    /// <summary>
+    /// The archived months (<c>yyyyMM</c>) of a tag with whether the archive is complete for them: true once the Scylla-only rows were merged
+    /// (phase 2: the part sources are scylla/merged or the month's sentinel has <c>scylla_at</c>). Empty when the tag has none.
+    /// </summary>
+    Task<IReadOnlyDictionary<int, bool>> ArchivedMonthsAsync(string tag, CancellationToken ct);
 
     /// <summary>Sold auctions of an archived month that ended in [<paramref name="from"/>, <paramref name="to"/>), newest first.</summary>
     IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, CancellationToken ct);
@@ -27,8 +31,10 @@ public interface IExportLive
 }
 
 /// <summary>
-/// The sold auctions of an export, newest first, one month at a time: a month the archive v2 has is read from the archive only,
-/// any other month from Scylla. A failing read fails the export instead of leaving a month out.
+/// The sold auctions of an export, newest first, one month at a time. A month the archive v2 has completely is read from the archive only;
+/// an archived month whose Scylla-only rows are not merged yet is read from the archive and then from Scylla for the rows the archive
+/// lacks (by auction uuid); any other month from Scylla. A failing read fails the export instead of leaving a month out.
+/// The range is (start, end] like the EndAfter/EndBefore filters of the old export.
 /// </summary>
 public class ExportRowSource
 {
@@ -46,14 +52,26 @@ public class ExportRowSource
         this.live = live ?? throw new ArgumentNullException(nameof(live));
     }
 
-    /// <summary>Called with the month (<c>yyyyMM</c>) and whether it is read from the archive, before its rows.</summary>
-    public Action<int, bool> OnMonth { get; set; }
+    /// <summary>Called with the month (<c>yyyyMM</c>) and where it is read from, before its rows.</summary>
+    public Action<int, MonthSource> OnMonth { get; set; }
 
-    /// <summary>Sold auctions of <paramref name="tag"/> that ended in [<paramref name="start"/>, <paramref name="end"/>), newest month first.</summary>
+    /// <summary>Where the rows of a month come from.</summary>
+    public enum MonthSource
+    {
+        /// <summary>The archive only, it is complete for the month.</summary>
+        Archive,
+        /// <summary>The archive, then Scylla for rows the archive lacks.</summary>
+        ArchiveAndScylla,
+        /// <summary>Scylla only, the month is not archived.</summary>
+        Scylla,
+    }
+
+    /// <summary>Sold auctions of <paramref name="tag"/> that ended after <paramref name="start"/> and at or before <paramref name="end"/>, newest month first.</summary>
     public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime start, DateTime end, [EnumeratorCancellation] CancellationToken ct = default)
     {
-        start = AsUtc(start);
-        end = AsUtc(end);
+        // (start, end] as half open [start + 1 tick, end + 1 tick), which the stores read
+        start = AsUtc(start).AddTicks(1);
+        end = AsUtc(end).AddTicks(1);
         if (end <= start)
             yield break;
         var (firstStart, _) = ArchiveMonths.MonthRange(FirstMonth);
@@ -63,8 +81,8 @@ public class ExportRowSource
             start = firstStart;
 
         var archived = archive == null
-            ? new HashSet<int>()
-            : new HashSet<int>(await archive.ArchivedMonthsAsync(tag, ct).ConfigureAwait(false) ?? Array.Empty<int>());
+            ? new Dictionary<int, bool>()
+            : await archive.ArchivedMonthsAsync(tag, ct).ConfigureAwait(false) ?? new Dictionary<int, bool>();
 
         // end is exclusive: an end exactly at a month start does not touch that month
         var month = ArchiveMonths.MonthOf(end.AddTicks(-1));
@@ -75,16 +93,33 @@ public class ExportRowSource
             var (monthStart, monthEnd) = ArchiveMonths.MonthRange(month);
             var from = start > monthStart ? start : monthStart;
             var to = end < monthEnd ? end : monthEnd;
-            var fromArchive = archived.Contains(month);
-            OnMonth?.Invoke(month, fromArchive);
-            var rows = fromArchive
-                ? archive.ReadSoldAsync(tag, month, from, to, ct)
-                : live.ReadSoldAsync(tag, from, to, ct);
-            await foreach (var row in rows.WithCancellation(ct).ConfigureAwait(false))
-                yield return row;
+            var source = !archived.TryGetValue(month, out var complete) ? MonthSource.Scylla
+                : complete ? MonthSource.Archive : MonthSource.ArchiveAndScylla;
+            OnMonth?.Invoke(month, source);
+            if (source == MonthSource.Scylla)
+            {
+                await foreach (var row in live.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                    yield return row;
+            }
+            else
+            {
+                // uuids of the month's archived rows, only needed while Scylla may add rows (one month, at most a few 100k)
+                var seen = source == MonthSource.ArchiveAndScylla ? new HashSet<string>(StringComparer.Ordinal) : null;
+                await foreach (var row in archive.ReadSoldAsync(tag, month, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                {
+                    seen?.Add(NormalizeUuid(row.Uuid));
+                    yield return row;
+                }
+                if (seen != null)
+                    await foreach (var row in live.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                        if (!seen.Contains(NormalizeUuid(row.Uuid)))
+                            yield return row;
+            }
             month = ArchiveMonths.Previous(month);
         }
     }
+
+    private static string NormalizeUuid(string uuid) => ArchivedAuctionQuery.NormalizeUuid(uuid) ?? string.Empty;
 
     private static DateTime AsUtc(DateTime value) => value.Kind switch
     {
@@ -98,17 +133,37 @@ public class ExportRowSource
 public class ReaderExportArchive : IExportArchive
 {
     private readonly ArchivedAuctionReader reader;
+    private readonly Func<CancellationToken, Task<HashSet<int>>> scyllaMergedMonths;
 
-    public ReaderExportArchive(ArchivedAuctionReader reader)
+    /// <param name="reader">The core reader.</param>
+    /// <param name="scyllaMergedMonths">Months (<c>yyyyMM</c>) whose sentinel has <c>scylla_at</c>; default: read from <c>archived_months</c>.</param>
+    public ReaderExportArchive(ArchivedAuctionReader reader, Func<CancellationToken, Task<HashSet<int>>> scyllaMergedMonths = null)
     {
         this.reader = reader ?? throw new ArgumentNullException(nameof(reader));
+        this.scyllaMergedMonths = scyllaMergedMonths ?? ReadScyllaMergedMonthsAsync;
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyCollection<int>> ArchivedMonthsAsync(string tag, CancellationToken ct)
+    public async Task<IReadOnlyDictionary<int, bool>> ArchivedMonthsAsync(string tag, CancellationToken ct)
     {
         var months = await reader.GetMonthsAsync(tag, ct).ConfigureAwait(false);
-        return months.Where(m => m.Parts > 0).Select(m => m.Month).ToList();
+        var archived = months.Where(m => m.Parts > 0).ToList();
+        if (archived.Count == 0)
+            return new Dictionary<int, bool>();
+        var merged = await scyllaMergedMonths(ct).ConfigureAwait(false) ?? new HashSet<int>();
+        return archived.ToDictionary(m => m.Month, m => IsScyllaSource(m.Source) || merged.Contains(m.Month));
+    }
+
+    /// <summary>A tag-month whose parts already came from Scylla had its Scylla rows merged.</summary>
+    internal static bool IsScyllaSource(string source)
+        => source == ArchivedAuctionBlock.SourceScylla || source == ArchivedAuctionBlock.SourceMerged;
+
+    private static async Task<HashSet<int>> ReadScyllaMergedMonthsAsync(CancellationToken ct)
+    {
+        using var db = new ArchiveContext();
+        var indexes = await db.ArchivedMonths.AsNoTracking().Where(m => m.TagId == 0 && m.ScyllaAt != null).Select(m => m.Month)
+            .ToListAsync(ct).ConfigureAwait(false);
+        return indexes.Select(i => ArchiveMonths.FromIndex(i)).ToHashSet();
     }
 
     /// <inheritdoc/>
@@ -127,7 +182,8 @@ public class ReaderExportArchive : IExportArchive
     {
         var row = auction.Row;
         var nbt = auction.NbtStrings;
-        row.FlatenedNBT = nbt as Dictionary<string, string> ?? nbt.ToDictionary(kv => kv.Key, kv => kv.Value);
+        // always an own dictionary: the empty map of ArchivedAuction is shared by every row without nbt
+        row.FlatenedNBT = nbt.Count == 0 ? new Dictionary<string, string>() : nbt as Dictionary<string, string> ?? new Dictionary<string, string>(nbt);
         return row;
     }
 }

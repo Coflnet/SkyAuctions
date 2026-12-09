@@ -70,7 +70,10 @@ public class ExportCsvWriter
     /// <summary>Only rows sold by or bid on by one of these player uuids (lower case, without dashes); empty: every row.</summary>
     public IReadOnlySet<string> Users { get; init; } = new HashSet<string>();
 
-    /// <summary>Only the first (newest) row of each item uid; rows without a uid are all kept.</summary>
+    /// <summary>
+    /// Only the first (newest) row of each item uid among the rows that match <see cref="Filter"/> and <see cref="Users"/>, i.e. the last
+    /// matching sale; rows without a uid are all kept.
+    /// </summary>
     public bool UniqueItems { get; init; }
 
     /// <summary>Checked every this many rows read, to stop a cancelled export early.</summary>
@@ -107,7 +110,9 @@ public class ExportCsvWriter
     public async Task<int> WriteAsync(IAsyncEnumerable<SaveAuction> rows, TextWriter writer, CancellationToken ct = default)
     {
         await writer.WriteAsync(Line(columns.Select(c => c.Name))).ConfigureAwait(false);
-        var seenUids = UniqueItems ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
+        // uids are 12 hex digits, kept as numbers: a 7 year export of a busy item has millions of them
+        var seenUids = UniqueItems ? new HashSet<long>() : null;
+        var seenOtherUids = UniqueItems ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
         var written = 0;
         var read = 0;
         await foreach (var auction in rows.WithCancellation(ct).ConfigureAwait(false))
@@ -121,8 +126,14 @@ public class ExportCsvWriter
             if (seenUids != null)
             {
                 var uid = ItemUid(auction);
-                if (!string.IsNullOrEmpty(uid) && !seenUids.Add(uid))
-                    continue;
+                if (!string.IsNullOrEmpty(uid))
+                {
+                    var isNew = uid.Length <= 15 && long.TryParse(uid, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var number)
+                        ? seenUids.Add(number)
+                        : seenOtherUids.Add(uid);
+                    if (!isNew)
+                        continue;
+                }
             }
             await writer.WriteAsync(Line(columns.Select(c => c.Value(auction)))).ConfigureAwait(false);
             written++;

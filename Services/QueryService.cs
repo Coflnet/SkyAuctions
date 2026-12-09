@@ -145,7 +145,8 @@ public class QueryService
             var timeKey = key;
             var rows = await table.Where(a => a.End >= from && a.End < to && a.IsSold && a.Tag == itemTag && a.TimeKey == timeKey).ExecuteAsync();
             foreach (var row in rows.OrderByDescending(a => a.End))
-                yield return ScyllaService.CassandraToOld(row);
+                // ReadRow anonymizes rows that still name an opted-out player, like every other Scylla read
+                yield return scyllaService.ReadRow(row);
         }
     }
 

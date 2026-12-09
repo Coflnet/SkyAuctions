@@ -46,11 +46,17 @@ public class ExportService : BackgroundService
     private readonly IExportArchive archive;
     private readonly IExportLive live;
     private readonly ILogger<ExportService> logger;
-    private readonly ConcurrentQueue<Guid> pendingJobs = new();
+    private readonly ExportQueue pendingJobs = new();
     private readonly ConcurrentDictionary<Guid, ExportRequest> knownJobs = new();
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> running = new();
     private readonly int partSize;
     private readonly TimeSpan recoveryDelay;
+
+    /// <summary>Job rows expire after this, long after their file was deleted.</summary>
+    private static readonly int JobTtlSeconds = (int)TimeSpan.FromDays(30).TotalSeconds;
+
+    /// <summary>How often stored jobs are checked for pending ones this instance does not know (e.g. queued on the previous pod).</summary>
+    private static readonly TimeSpan RescanInterval = TimeSpan.FromMinutes(5);
 
     public ExportService(
         ISession session,
@@ -84,62 +90,78 @@ public class ExportService : BackgroundService
 
         var configuredPart = config.GetValue<int?>("S3:ExportPartSizeBytes") ?? 16 * 1024 * 1024;
         partSize = Math.Max(MultipartUploadStream.MinPartSize, configuredPart);
-        // a rolling update overlaps old and new pod: wait until the old one stopped before taking over its jobs
-        recoveryDelay = TimeSpan.FromSeconds(config.GetValue<int?>("EXPORT:RecoveryDelaySeconds") ?? 120);
+        // a rolling update overlaps old and new pod: wait until the old one stopped before taking over its running job
+        recoveryDelay = TimeSpan.FromSeconds(config.GetValue<int?>("EXPORT:RecoveryDelaySeconds") ?? 300);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Export service started");
-        _ = Task.Run(() => RecoverAfterDelay(stoppingToken), stoppingToken);
+        _ = Task.Run(() => RecoverLoop(stoppingToken), stoppingToken);
         _ = Task.Run(() => DeleteExpiredLoop(stoppingToken), stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
-            if (!pendingJobs.TryDequeue(out var jobId))
+            if (!pendingJobs.TryTake(out var jobId))
             {
-                await Task.Delay(2000, stoppingToken);
+                await Task.Delay(2000, stoppingToken).ContinueWith(_ => { });
                 continue;
             }
 
             if (!knownJobs.TryGetValue(jobId, out var request))
                 continue;
 
-            if (request.AbortRequested || request.Status != ExportStatus.Pending)
-                continue;
-
-            await Run(request, stoppingToken);
+            try
+            {
+                // another pod may have started (or a user stopped) this job since it was queued here: run what is stored
+                var stored = await GetJob(request.ByEmail, jobId);
+                if (stored == null || stored.Status != ExportStatus.Pending)
+                {
+                    knownJobs.TryRemove(jobId, out _);
+                    continue;
+                }
+                stored.AbortRequested |= request.AbortRequested;
+                knownJobs[jobId] = stored;
+                await Run(stored, stoppingToken);
+            }
+            catch (Exception e)
+            {
+                // never let a failing save stop the host (BackgroundService exceptions stop it by default)
+                logger.LogError(e, "Export job {JobId} could not be finished", jobId);
+            }
         }
     }
 
     private async Task Run(ExportRequest request, CancellationToken stoppingToken)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        // registered before the abort check: AbortScheduled sets the flag before it looks for the token, so an abort is never lost
         running[request.JobId] = cancel;
         try
         {
+            if (request.AbortRequested || request.Status != ExportStatus.Pending)
+            {
+                if (request.AbortRequested && request.Status == ExportStatus.Pending)
+                    await Finish(request, ExportStatus.Aborted, null);
+                return;
+            }
             request.Status = ExportStatus.InProgress;
             await Save(request);
             await RunExport(request, cancel.Token);
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception) when (stoppingToken.IsCancellationRequested && !request.AbortRequested)
         {
-            // shutting down: the job stays InProgress and the next instance runs it again (RecoverAfterDelay)
+            // shutting down (whatever exception type the cancellation surfaced as): the job stays InProgress and is run again after the restart
             logger.LogInformation("Export job {JobId} interrupted by shutdown", request.JobId);
         }
         catch (Exception) when (request.AbortRequested)
         {
             // cancelled through AbortScheduled; some clients surface the cancellation as their own exception type
-            request.Status = ExportStatus.Aborted;
-            request.CompletedAt = DateTime.UtcNow;
-            await Save(request);
+            await Finish(request, ExportStatus.Aborted, null);
         }
         catch (Exception e)
         {
             logger.LogError(e, "Failed export job {JobId}", request.JobId);
-            request.Status = ExportStatus.Failed;
-            request.Error = UserFacingError(e).Truncate(1024);
-            request.CompletedAt = DateTime.UtcNow;
-            await Save(request);
+            await Finish(request, ExportStatus.Failed, UserFacingError(e).Truncate(1024));
             try
             {
                 await SendExportFailureToDiscord(request);
@@ -152,7 +174,17 @@ public class ExportService : BackgroundService
         finally
         {
             running.TryRemove(request.JobId, out _);
+            if (request.Status != ExportStatus.Pending && request.Status != ExportStatus.InProgress)
+                knownJobs.TryRemove(request.JobId, out _);
         }
+    }
+
+    private Task Finish(ExportRequest request, ExportStatus status, string error)
+    {
+        request.Status = status;
+        request.Error = error;
+        request.CompletedAt = DateTime.UtcNow;
+        return Save(request);
     }
 
     private async Task RunExport(ExportRequest request, CancellationToken ct)
@@ -182,10 +214,12 @@ public class ExportService : BackgroundService
         var months = new MonthTally();
         var source = new ExportRowSource(archive, live)
         {
-            OnMonth = (_, fromArchive) =>
+            OnMonth = (_, from) =>
             {
-                if (fromArchive)
+                if (from == ExportRowSource.MonthSource.Archive)
                     months.FromArchive++;
+                else if (from == ExportRowSource.MonthSource.ArchiveAndScylla)
+                    months.Merged++;
                 else
                     months.FromLive++;
             },
@@ -211,8 +245,8 @@ public class ExportService : BackgroundService
         request.CompletedAt = DateTime.UtcNow;
         await Save(request);
 
-        logger.LogInformation("Completed export job {JobId}: {Rows} rows, {Bytes} bytes, {ArchiveMonths} months from the archive, {LiveMonths} from Scylla",
-            request.JobId, rowCount, bytes, months.FromArchive, months.FromLive);
+        logger.LogInformation("Completed export job {JobId}: {Rows} rows, {Bytes} bytes, months: {ArchiveMonths} from the archive, {MergedMonths} archive plus Scylla, {LiveMonths} from Scylla",
+            request.JobId, rowCount, bytes, months.FromArchive, months.Merged, months.FromLive);
 
         try
         {
@@ -238,8 +272,20 @@ public class ExportService : BackgroundService
         if (request.DiscordWebhookUrl != null && !IsDiscordWebhook(request.DiscordWebhookUrl))
             throw new CoflnetException("invalid_webhook", "The Discord webhook url has to look like https://discord.com/api/webhooks/...");
 
-        // columns are checked now, not when the job runs
+        // columns and filters are checked now, not when the job runs
         _ = new ExportCsvWriter(request.Columns);
+        try
+        {
+            queryService.CompileFilter(ItemFilters(request.Filters));
+        }
+        catch (CoflnetException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            throw new CoflnetException("invalid_filter", "One of the filters is not supported: " + e.Message.Truncate(200));
+        }
 
         request.JobId = Guid.NewGuid();
         request.RequestedAt = DateTime.UtcNow;
@@ -270,7 +316,7 @@ public class ExportService : BackgroundService
 
         await Save(request);
         knownJobs[request.JobId] = request;
-        pendingJobs.Enqueue(request.JobId);
+        pendingJobs.Add(request.JobId, request.ByEmail, request.RequestedAt);
 
         try
         {
@@ -317,12 +363,15 @@ public class ExportService : BackgroundService
         if (job.Status != ExportStatus.Pending && job.Status != ExportStatus.InProgress)
             throw new CoflnetException("not_abortable", "Only waiting or running exports can be aborted");
 
+        // the flag first, then the token: Run registers its token before it checks the flag, so one of the two sees the other
         job.AbortRequested = true;
         if (knownJobs.TryGetValue(jobId, out var local))
             local.AbortRequested = true;
+        pendingJobs.Remove(jobId);
         if (running.TryGetValue(jobId, out var cancel))
         {
-            // Run() saves Aborted once the export stopped
+            // stored now, so a restart before Run() saves Aborted does not run the job again
+            await Save(local ?? job);
             cancel.Cancel();
             return;
         }
@@ -333,6 +382,7 @@ public class ExportService : BackgroundService
         {
             local.Status = job.Status;
             local.CompletedAt = job.CompletedAt;
+            knownJobs.TryRemove(jobId, out _);
         }
         await Save(job);
     }
@@ -363,7 +413,8 @@ public class ExportService : BackgroundService
 
     /// <summary>
     /// <paramref name="job"/> with <see cref="ExportRequest.SignedUrl"/> signed for the time left and <see cref="ExportRequest.SignedUrlExpiresAt"/>
-    /// set to when the file expires; both null unless the job is done and has a file. The stored S3 key is not returned.
+    /// set to when the file expires; both null unless the job is done and has a file. This internal API still returns the whole job
+    /// (email, webhook url, S3 key); SkyApi passes on only <c>ArchiveExportSummary</c>.
     /// </summary>
     internal static ExportRequest WithDownloadLink(ExportRequest job, DateTime now, Func<string, TimeSpan, string> sign)
     {
@@ -420,48 +471,71 @@ public class ExportService : BackgroundService
     private string Sign(string key, TimeSpan duration) => s3?.GetSignedDownloadUrl(key, duration);
 
     /// <summary>
-    /// Queues the jobs that were pending when the service stopped, and runs interrupted ones (InProgress) once more;
-    /// a job interrupted a second time fails, so an export that kills the service can not loop.
+    /// Takes over stored jobs this instance does not know. The first pass (after <see cref="recoveryDelay"/>, when the old pod of a rolling
+    /// update stopped) also runs interrupted jobs (InProgress) once more; a job interrupted a second time fails, so an export that kills the
+    /// service can not loop. Later passes every <see cref="RescanInterval"/> only queue pending jobs, e.g. ones the old pod accepted late.
+    /// Aborted-but-unfinished jobs are closed as Aborted.
     /// </summary>
-    private async Task RecoverAfterDelay(CancellationToken stoppingToken)
+    private async Task RecoverLoop(CancellationToken stoppingToken)
     {
         try
         {
             await Task.Delay(recoveryDelay, stoppingToken);
-            var jobs = (await exportJobs.ExecuteAsync())
-                .Where(j => j.Status == ExportStatus.Pending || j.Status == ExportStatus.InProgress)
-                .OrderBy(j => j.RequestedAt)
-                .ToList();
-            foreach (var job in jobs)
+            var first = true;
+            while (!stoppingToken.IsCancellationRequested)
             {
-                if (knownJobs.ContainsKey(job.JobId))
-                    continue;
-                if (job.Status == ExportStatus.InProgress)
+                try
                 {
-                    if (job.Error == InterruptedMarker)
-                    {
-                        job.Status = ExportStatus.Failed;
-                        job.Error = "The export was interrupted twice, please start it again with a shorter time range";
-                        job.CompletedAt = DateTime.UtcNow;
-                        await Save(job);
-                        continue;
-                    }
-                    job.Status = ExportStatus.Pending;
-                    job.Error = InterruptedMarker;
-                    await Save(job);
+                    await Recover(first);
+                    first = false;
                 }
-                knownJobs[job.JobId] = job;
-                pendingJobs.Enqueue(job.JobId);
+                catch (Exception e)
+                {
+                    logger.LogError(e, "Could not recover export jobs");
+                }
+                await Task.Delay(RescanInterval, stoppingToken);
             }
-            logger.LogInformation("Recovered {Count} export jobs", jobs.Count);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
         }
-        catch (Exception e)
+    }
+
+    private async Task Recover(bool takeOverRunning)
+    {
+        var jobs = (await exportJobs.ExecuteAsync())
+            .Where(j => j.Status == ExportStatus.Pending || j.Status == ExportStatus.InProgress)
+            .OrderBy(j => j.RequestedAt)
+            .ToList();
+        var queued = 0;
+        foreach (var job in jobs)
         {
-            logger.LogError(e, "Could not recover export jobs");
+            if (knownJobs.ContainsKey(job.JobId) || running.ContainsKey(job.JobId))
+                continue;
+            if (job.AbortRequested)
+            {
+                await Finish(job, ExportStatus.Aborted, null);
+                continue;
+            }
+            if (job.Status == ExportStatus.InProgress)
+            {
+                if (!takeOverRunning)
+                    continue;
+                if (job.Error == InterruptedMarker)
+                {
+                    await Finish(job, ExportStatus.Failed, "The export was interrupted twice, please start it again with a shorter time range");
+                    continue;
+                }
+                job.Status = ExportStatus.Pending;
+                job.Error = InterruptedMarker;
+                await Save(job);
+            }
+            knownJobs[job.JobId] = job;
+            pendingJobs.Add(job.JobId, job.ByEmail, job.RequestedAt);
+            queued++;
         }
+        if (queued > 0)
+            logger.LogInformation("Recovered {Count} export jobs", queued);
     }
 
     /// <summary>Hourly: deletes export files past <see cref="ExportRetention.DeleteAfter"/>.</summary>
@@ -502,8 +576,8 @@ public class ExportService : BackgroundService
         return jobs.FirstOrDefault(j => j.JobId == jobId);
     }
 
-    /// <summary>Stores the job; download links are signed on read and never stored.</summary>
-    private Task Save(ExportRequest request) => exportJobs.Insert(request.ForStorage()).ExecuteAsync();
+    /// <summary>Stores the job; download links are signed on read and never stored. Rows expire after 30 days.</summary>
+    private Task Save(ExportRequest request) => exportJobs.Insert(request.ForStorage()).SetTTL(JobTtlSeconds).ExecuteAsync();
 
     private static string NormalizeEmail(string email) => (email ?? string.Empty).Trim().ToLowerInvariant();
 
@@ -548,6 +622,7 @@ public class ExportService : BackgroundService
     private sealed class MonthTally
     {
         public int FromArchive;
+        public int Merged;
         public int FromLive;
     }
 

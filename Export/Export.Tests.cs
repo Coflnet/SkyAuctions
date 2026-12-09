@@ -65,11 +65,11 @@ public class ExportRowSourceTests
 
     private class FakeArchive : IExportArchive
     {
-        public HashSet<int> Months = new();
+        public Dictionary<int, bool> Months = new();
         public List<(int Month, DateTime From, DateTime To)> Reads = new();
         public Exception FailOn;
 
-        public Task<IReadOnlyCollection<int>> ArchivedMonthsAsync(string tag, CancellationToken ct) => Task.FromResult<IReadOnlyCollection<int>>(Months);
+        public Task<IReadOnlyDictionary<int, bool>> ArchivedMonthsAsync(string tag, CancellationToken ct) => Task.FromResult<IReadOnlyDictionary<int, bool>>(Months);
 
         public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
         {
@@ -84,12 +84,17 @@ public class ExportRowSourceTests
     private class FakeLive : IExportLive
     {
         public List<(DateTime From, DateTime To)> Reads = new();
+        /// <summary>Also returns a row with the uuid the fake archive has for the month (written with dashes and upper case).</summary>
+        public bool AlsoArchivedRow;
 
         public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.Yield();
             Reads.Add((from, to));
-            yield return new SaveAuction { Uuid = "live-" + ArchiveMonths.MonthOf(from), End = to.AddSeconds(-1) };
+            var month = ArchiveMonths.MonthOf(from);
+            if (AlsoArchivedRow)
+                yield return new SaveAuction { Uuid = "ARCHIVE-" + month, End = to.AddSeconds(-2) };
+            yield return new SaveAuction { Uuid = "live-" + month, End = to.AddSeconds(-1) };
         }
     }
 
@@ -106,28 +111,47 @@ public class ExportRowSourceTests
     [Test]
     public async Task ArchivedMonthsComeFromTheArchiveAndTheRestFromScyllaNewestFirst()
     {
-        var archive = new FakeArchive { Months = { 202609, 202610 } };
+        var archive = new FakeArchive { Months = { [202609] = true, [202610] = true } };
         var live = new FakeLive();
         var rows = await Read(new ExportRowSource(archive, live), Utc(2026, 9, 15), Utc(2026, 12, 9));
 
         Assert.That(rows, Is.EqualTo(new[] { "live-202612", "live-202611", "archive-202610", "archive-202609" }));
-        Assert.That(archive.Reads[1], Is.EqualTo((202609, Utc(2026, 9, 15), Utc(2026, 10, 1))));
-        Assert.That(live.Reads[0], Is.EqualTo((Utc(2026, 12, 1), Utc(2026, 12, 9))));
+        // (start, end] like the old EndAfter/EndBefore filters: read as [start + 1 tick, end + 1 tick)
+        Assert.That(archive.Reads[1], Is.EqualTo((202609, Utc(2026, 9, 15).AddTicks(1), Utc(2026, 10, 1))));
+        Assert.That(live.Reads[0], Is.EqualTo((Utc(2026, 12, 1), Utc(2026, 12, 9).AddTicks(1))));
     }
 
     [Test]
-    public async Task SevenYearsStartAtTheFirstMonthWithDataAndAnEndOnAMonthStartSkipsThatMonth()
+    public async Task SevenYearsStartAtTheFirstMonthWithDataAndAnEndOnAMonthStartReadsOnlyThatInstant()
     {
         var archive = new FakeArchive();
         for (var m = 201901; m <= 202610; m = ArchiveMonths.Next(m))
-            archive.Months.Add(m);
+            archive.Months[m] = true;
         var live = new FakeLive();
         var rows = await Read(new ExportRowSource(archive, live), Utc(2010, 1, 1), Utc(2026, 11, 1));
 
-        Assert.That(live.Reads, Is.Empty);
-        Assert.That(rows.Count, Is.EqualTo(8 * 12 - 2));
-        Assert.That(rows.First(), Is.EqualTo("archive-202610"));
+        Assert.That(live.Reads, Is.EqualTo(new[] { (Utc(2026, 11, 1), Utc(2026, 11, 1).AddTicks(1)) }), "the end is inclusive");
+        Assert.That(rows.Count, Is.EqualTo(8 * 12 - 2 + 1));
+        Assert.That(rows[1], Is.EqualTo("archive-202610"));
         Assert.That(rows.Last(), Is.EqualTo("archive-201901"));
+        Assert.That(archive.Reads.Last().From, Is.EqualTo(Utc(2019, 1, 1)));
+    }
+
+    [Test]
+    public async Task ArchivedMonthsWithoutMergedScyllaRowsGetTheScyllaRowsTheArchiveLacks()
+    {
+        var archive = new FakeArchive { Months = { [202403] = false, [202402] = true } };
+        var live = new FakeLive { AlsoArchivedRow = true };
+        var source = new ExportRowSource(archive, live);
+        var sources = new List<ExportRowSource.MonthSource>();
+        source.OnMonth = (_, s) => sources.Add(s);
+
+        var rows = await Read(source, Utc(2024, 2, 10), Utc(2024, 3, 20));
+
+        // 2024-03: the archive row, then only the Scylla row it does not have (the duplicate differs only in case and dashes)
+        Assert.That(rows, Is.EqualTo(new[] { "archive-202403", "live-202403", "archive-202402" }));
+        Assert.That(sources, Is.EqualTo(new[] { ExportRowSource.MonthSource.ArchiveAndScylla, ExportRowSource.MonthSource.Archive }));
+        Assert.That(live.Reads, Has.Count.EqualTo(1));
     }
 
     [Test]
@@ -141,7 +165,7 @@ public class ExportRowSourceTests
     [Test]
     public void AFailingArchiveMonthFailsTheExport()
     {
-        var archive = new FakeArchive { Months = { 202010 }, FailOn = new InvalidDataException("missing part") };
+        var archive = new FakeArchive { Months = { [202010] = true }, FailOn = new InvalidDataException("missing part") };
         var source = new ExportRowSource(archive, new FakeLive());
         Assert.ThrowsAsync<InvalidDataException>(() => Read(source, Utc(2020, 10, 1), Utc(2020, 11, 1)));
     }
@@ -209,15 +233,59 @@ public class ReaderExportArchiveTests
             Month = Sep, Parts = 1, Rows = rows.Length, SoldRows = 4, PartSha256 = new List<string> { block.Sha256() },
             Source = ArchivedAuctionBlock.SourceMariaDb, VerifiedAt = SepStart.AddMonths(2),
         }));
-        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, lookup, NullLogger.Instance));
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, lookup, NullLogger.Instance), _ => Task.FromResult(new HashSet<int> { Sep }));
 
-        Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new[] { Sep }));
+        Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new Dictionary<int, bool> { [Sep] = true }));
         var read = new List<SaveAuction>();
         await foreach (var a in archive.ReadSoldAsync(Tag, Sep, SepStart.AddDays(2), SepStart.AddDays(20), default))
             read.Add(a);
         // day 20 is the exclusive end, day 5 is unsold
         Assert.That(read.Select(a => a.HighestBidAmount), Is.EqualTo(new[] { 700L, 500L }));
-        Assert.That(read.All(a => a.FlatenedNBT != null), Is.True);
+        Assert.That(read.All(a => a.FlatenedNBT != null && a.FlatenedNBT.Count == 0), Is.True, "unparsable item bytes: an empty map");
+        read[0].FlatenedNBT["mutated"] = "x";
+        Assert.That(read[1].FlatenedNBT, Is.Empty, "rows without nbt do not share one map");
+    }
+
+    [Test]
+    public async Task ArchivedMariaDbRowsAreFilterableByTheirItemBytes()
+    {
+        PlayerOptOut.ResetMemory();
+        var store = new InMemoryAuctionBlobStore();
+        var bytes = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") { new fNbt.Tags.NbtString("uid", "abcdef123456"), new fNbt.Tags.NbtInt("rarity_upgrades", 1) })
+            .SaveToBuffer(fNbt.NbtCompression.None);
+        var row = Row(1, 3, 500);
+        row.NbtData = new NbtData { data = bytes };
+        var block = ArchivedAuctionBlock.FromAuctions(Tag, Sep, 0, ArchivedAuctionBlock.SourceMariaDb, new[] { row });
+        await store.WriteBlockAsync(block);
+        await store.WriteIndexAsync(new ArchivedTagIndex { Tag = Tag }.Upsert(new ArchivedMonthEntry
+        {
+            Month = Sep, Parts = 1, Rows = 1, SoldRows = 1, PartSha256 = new List<string> { block.Sha256() },
+            Source = ArchivedAuctionBlock.SourceMariaDb, VerifiedAt = SepStart.AddMonths(2),
+        }));
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), _ => Task.FromResult(new HashSet<int>()));
+
+        Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new Dictionary<int, bool> { [Sep] = false }), "MariaDB parts without scylla_at are not complete");
+        var read = new List<SaveAuction>();
+        await foreach (var a in archive.ReadSoldAsync(Tag, Sep, SepStart, SepStart.AddMonths(1), default))
+            read.Add(a);
+        Assert.That(read.Single().FlatenedNBT["rarity_upgrades"], Is.EqualTo("1"));
+        Assert.That(ExportCsvWriter.ItemUid(read.Single()), Is.EqualTo("abcdef123456"));
+    }
+
+    [TestCase("scylla", false, true)]
+    [TestCase("merged", false, true)]
+    [TestCase("mariadb", true, true)]
+    [TestCase("mariadb", false, false)]
+    public async Task AMonthIsCompleteOnceItsScyllaRowsAreMerged(string source, bool scyllaAt, bool complete)
+    {
+        var store = new InMemoryAuctionBlobStore();
+        await store.WriteIndexAsync(new ArchivedTagIndex { Tag = Tag }.Upsert(new ArchivedMonthEntry
+        {
+            Month = Sep, Parts = 1, Rows = 1, SoldRows = 1, PartSha256 = new List<string> { "x" }, Source = source, VerifiedAt = SepStart,
+        }));
+        var merged = scyllaAt ? new HashSet<int> { Sep } : new HashSet<int>();
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance), _ => Task.FromResult(merged));
+        Assert.That((await archive.ArchivedMonthsAsync(Tag, default))[Sep], Is.EqualTo(complete));
     }
 
     [Test]
@@ -424,6 +492,14 @@ public class ExportCsvWriterTests
     }
 
     [Test]
+    public async Task OnlyLastSaleComparesHexUidsAsNumbersAndKeepsOtherUidsApart()
+    {
+        var writer = new ExportCsvWriter(new[] { "uuid" }) { UniqueItems = true };
+        var (_, lines) = await Write(writer, Sold("a", "00000000000f"), Sold("b", "f"), Sold("c", "not-hex-uid"), Sold("d", "NOT-HEX-UID"), Sold("e", "0000000000000000000f"));
+        Assert.That(lines.Skip(1), Is.EqualTo(new[] { "a", "c", "e" }));
+    }
+
+    [Test]
     public async Task UsersMatchSellerOrAnyBidderAndFiltersApply()
     {
         var writer = new ExportCsvWriter(new[] { "uuid" })
@@ -553,5 +629,41 @@ public class ExportServiceRuleTests
     {
         Assert.That(UserFacingError(new CoflnetException("end_in_future", "End time may not be in the future")), Is.EqualTo("End time may not be in the future"));
         Assert.That(UserFacingError(new InvalidDataException("Part 3 of X is labelled Y")), Does.Not.Contain("Part 3"));
+    }
+}
+
+public class ExportQueueTests
+{
+    private static readonly DateTime T0 = new(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    [Test]
+    public void UsersTakeTurnsAndEachUsersOldestRequestGoesFirst()
+    {
+        var queue = new ExportQueue();
+        Guid Id(int n) => new Guid(n, 0, 0, new byte[8]);
+        queue.Add(Id(1), "heavy", T0);
+        queue.Add(Id(2), "heavy", T0.AddMinutes(1));
+        queue.Add(Id(3), "heavy", T0.AddMinutes(2));
+        queue.Add(Id(4), "light", T0.AddMinutes(3));
+        queue.Add(Id(1), "heavy", T0); // already waiting
+
+        Assert.That(queue.TryTake(out var first), Is.True);
+        queue.Add(Id(5), "other", T0.AddMinutes(9));
+        var taken = new List<Guid> { first };
+        while (queue.TryTake(out var next))
+            taken.Add(next);
+
+        Assert.That(taken, Is.EqualTo(new[] { Id(1), Id(4), Id(5), Id(2), Id(3) }));
+        Assert.That(queue.Count, Is.Zero);
+    }
+
+    [Test]
+    public void RemovedJobsAreNotTaken()
+    {
+        var queue = new ExportQueue();
+        var id = Guid.NewGuid();
+        queue.Add(id, "u", T0);
+        queue.Remove(id);
+        Assert.That(queue.TryTake(out _), Is.False);
     }
 }
