@@ -57,6 +57,7 @@ public class ExportService : BackgroundService
 
     /// <summary>How often stored jobs are checked for pending ones this instance does not know (e.g. queued on the previous pod).</summary>
     private static readonly TimeSpan RescanInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan StopPollInterval = TimeSpan.FromSeconds(30);
 
     public ExportService(
         ISession session,
@@ -146,7 +147,16 @@ public class ExportService : BackgroundService
             }
             request.Status = ExportStatus.InProgress;
             await Save(request);
-            await RunExport(request, cancel.Token);
+            using var stopWatching = new CancellationTokenSource();
+            _ = WatchForStop(request, cancel, stopWatching.Token);
+            try
+            {
+                await RunExport(request, cancel.Token);
+            }
+            finally
+            {
+                stopWatching.Cancel();
+            }
         }
         catch (Exception) when (stoppingToken.IsCancellationRequested && !request.AbortRequested)
         {
@@ -185,6 +195,39 @@ public class ExportService : BackgroundService
         request.Error = error;
         request.CompletedAt = DateTime.UtcNow;
         return Save(request);
+    }
+
+    /// <summary>A stop sent to another pod is only stored: the pod running the job looks for it every <see cref="StopPollInterval"/>.</summary>
+    private async Task WatchForStop(ExportRequest request, CancellationTokenSource cancel, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(StopPollInterval, ct).ContinueWith(_ => { });
+            if (ct.IsCancellationRequested)
+                return;
+            try
+            {
+                if (await StopStored(request))
+                {
+                    cancel.Cancel();
+                    return;
+                }
+            }
+            catch (Exception e)
+            {
+                logger.LogWarning(e, "Could not check export job {JobId} for a stop", request.JobId);
+            }
+        }
+    }
+
+    /// <summary>Whether a stop for the job was stored (by any pod); sets the flag on <paramref name="request"/>.</summary>
+    private async Task<bool> StopStored(ExportRequest request)
+    {
+        var stored = await GetJob(request.ByEmail, request.JobId);
+        if (stored?.AbortRequested != true)
+            return false;
+        request.AbortRequested = true;
+        return true;
     }
 
     private async Task RunExport(ExportRequest request, CancellationToken ct)
@@ -235,6 +278,10 @@ public class ExportService : BackgroundService
             await upload.CompleteAsync();
             bytes = upload.BytesWritten;
         }
+
+        // a stop that arrived after the last check must not be overwritten with Done (the file is removed with its day)
+        if (await StopStored(request))
+            throw new OperationCanceledException("Export stopped by the user");
 
         request.S3Key = key;
         request.SignedUrl = null;
@@ -373,6 +420,12 @@ public class ExportService : BackgroundService
             // stored now, so a restart before Run() saves Aborted does not run the job again
             await Save(local ?? job);
             cancel.Cancel();
+            return;
+        }
+        if (job.Status == ExportStatus.InProgress)
+        {
+            // running on another pod: it sees the stored flag within StopPollInterval; if that pod is gone, the next rescan closes the job
+            await Save(job);
             return;
         }
 

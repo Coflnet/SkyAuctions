@@ -138,7 +138,9 @@ Content-Type: application/json
 - `GET /export/jobs/{email}` returns the jobs newest first. A `Done` job carries a `SignedUrl` signed on that read for the time left until
   `SignedUrlExpiresAt` = completion + 7 days (the SigV4 maximum); the link is never stored. After that it is null.
 - Files are deleted hourly once their key day is 9 days old (also the older `exports/{email}/{day}/` keys).
-- Jobs are stored for 30 days (Cassandra TTL). `POST /export/jobs/{email}/{jobId}/abort` stops a waiting or running job.
+- Jobs are stored for 30 days (Cassandra TTL). `POST /export/jobs/{email}/{jobId}/abort` stops a waiting or running job; a job
+  running on another pod is stopped by that pod within 30 seconds (it polls the stored stop flag, and checks it once more before saving
+  `Done`).
 - After a restart, a job that was running is run once more after `EXPORT:RecoveryDelaySeconds` (default 300, waits out the old pod of a
   rolling update); interrupted a second time it fails. Pending jobs are picked up every 5 minutes, so jobs requested on another pod are
   not lost; a job is read again right before it starts and skipped if another pod has started it meanwhile.
