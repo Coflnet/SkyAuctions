@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -9,6 +10,7 @@ using Cassandra;
 using Cassandra.Data.Linq;
 using Cassandra.Mapping;
 using Coflnet.Sky.Core;
+using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -17,23 +19,46 @@ using RestSharp;
 
 namespace Coflnet.Sky.Auctions.Services;
 
+/// <summary>
+/// Runs archive exports one at a time: the sold auctions of a tag in a time range are read month by month (archive v2 where it has the
+/// month, Scylla otherwise), filtered, and streamed as CSV into the bucket under <see cref="ExportRetention.Prefix"/>.
+/// The file can be downloaded through a link signed on every read for <see cref="ExportRetention.Duration"/> after the export finished,
+/// and is deleted afterwards. Jobs live in Cassandra (<c>export_jobs_v2</c>); pending and interrupted jobs are picked up again after a restart.
+/// </summary>
 public class ExportService : BackgroundService
 {
+    /// <summary>Weight of the exports one user may have pending or running at once.</summary>
+    public const int MaxActivePerUser = 4;
+
+    /// <summary>Weight of a full auction export (<see cref="ExportCsvWriter.FullPreset"/>), which is many times larger; any other counts 1.</summary>
+    public const int FullWeight = 2;
+
+    internal static int Weight(ExportRequest job) => ExportCsvWriter.IsFull(job.Columns) ? FullWeight : 1;
+
+    /// <summary>Marks a job that was requeued once after a restart; a second interruption fails it instead of looping.</summary>
+    internal const string InterruptedMarker = "Interrupted by a restart, started again";
+
+    private const string CsvContentType = "text/csv; charset=utf-8";
+
     private readonly Table<ExportRequest> exportJobs;
     private readonly QueryService queryService;
     private readonly S3StorageService s3;
+    private readonly IExportArchive archive;
+    private readonly IExportLive live;
     private readonly ILogger<ExportService> logger;
-    private readonly IConfiguration config;
     private readonly ConcurrentQueue<Guid> pendingJobs = new();
     private readonly ConcurrentDictionary<Guid, ExportRequest> knownJobs = new();
-    private readonly TimeSpan signedUrlDuration;
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> running = new();
+    private readonly int partSize;
+    private readonly TimeSpan recoveryDelay;
 
     public ExportService(
         ISession session,
         QueryService queryService,
         ILogger<ExportService> logger,
         IConfiguration config,
-        S3StorageService s3 = null)
+        S3StorageService s3 = null,
+        ArchivedAuctionReader archiveReader = null)
     {
         var mapping = new MappingConfiguration().Define(
             new Map<ExportRequest>()
@@ -51,15 +76,23 @@ public class ExportService : BackgroundService
         this.queryService = queryService;
         this.s3 = s3;
         this.logger = logger;
-        this.config = config;
 
-        var signedMinutes = int.TryParse(config["S3:ExportSignedUrlMinutes"], out var minutes) ? minutes : 60 * 24;
-        signedUrlDuration = TimeSpan.FromMinutes(Math.Max(5, signedMinutes));
+        archive = archiveReader != null && archiveReader.IsEnabled ? new ReaderExportArchive(archiveReader) : null;
+        if (archive == null)
+            logger.LogWarning("Archive v2 reader is not available: exports read every month from Scylla");
+        live = new ScyllaExportLive(queryService);
+
+        var configuredPart = config.GetValue<int?>("S3:ExportPartSizeBytes") ?? 16 * 1024 * 1024;
+        partSize = Math.Max(MultipartUploadStream.MinPartSize, configuredPart);
+        // a rolling update overlaps old and new pod: wait until the old one stopped before taking over its jobs
+        recoveryDelay = TimeSpan.FromSeconds(config.GetValue<int?>("EXPORT:RecoveryDelaySeconds") ?? 120);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Export service started");
+        _ = Task.Run(() => RecoverAfterDelay(stoppingToken), stoppingToken);
+        _ = Task.Run(() => DeleteExpiredLoop(stoppingToken), stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
             if (!pendingJobs.TryDequeue(out var jobId))
@@ -69,126 +102,121 @@ public class ExportService : BackgroundService
             }
 
             if (!knownJobs.TryGetValue(jobId, out var request))
-            {
                 continue;
-            }
 
             if (request.AbortRequested || request.Status != ExportStatus.Pending)
-            {
-                request.Status = ExportStatus.Aborted;
-                await Save(request);
                 continue;
-            }
 
+            await Run(request, stoppingToken);
+        }
+    }
+
+    private async Task Run(ExportRequest request, CancellationToken stoppingToken)
+    {
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        running[request.JobId] = cancel;
+        try
+        {
             request.Status = ExportStatus.InProgress;
             await Save(request);
-
+            await RunExport(request, cancel.Token);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // shutting down: the job stays InProgress and the next instance runs it again (RecoverAfterDelay)
+            logger.LogInformation("Export job {JobId} interrupted by shutdown", request.JobId);
+        }
+        catch (Exception) when (request.AbortRequested)
+        {
+            // cancelled through AbortScheduled; some clients surface the cancellation as their own exception type
+            request.Status = ExportStatus.Aborted;
+            request.CompletedAt = DateTime.UtcNow;
+            await Save(request);
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Failed export job {JobId}", request.JobId);
+            request.Status = ExportStatus.Failed;
+            request.Error = UserFacingError(e).Truncate(1024);
+            request.CompletedAt = DateTime.UtcNow;
+            await Save(request);
             try
             {
-                await RunExport(request, stoppingToken);
+                await SendExportFailureToDiscord(request);
             }
-            catch (OperationCanceledException) when (request.AbortRequested)
+            catch (Exception ex)
             {
-                request.Status = ExportStatus.Aborted;
-                request.CompletedAt = DateTime.UtcNow;
-                await Save(request);
+                logger.LogError(ex, "Failed to send export failure webhook");
             }
-            catch (Exception e)
-            {
-                logger.LogError(e, "Failed export job {JobId} for {Email}", request.JobId, request.ByEmail);
-                request.Status = ExportStatus.Failed;
-                request.Error = e.Message.Truncate(1024);
-                request.CompletedAt = DateTime.UtcNow;
-                await Save(request);
-                try
-                {
-                    await SendExportFailureToDiscord(request, e);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(ex, "Failed to send export failure webhook");
-                }
-            }
+        }
+        finally
+        {
+            running.TryRemove(request.JobId, out _);
         }
     }
 
     private async Task RunExport(ExportRequest request, CancellationToken ct)
     {
         if (s3 == null)
-        {
-            // Defense-in-depth: also check the config in case the DI registration
-            // didn't pick up S3:ENABLED due to config-source ordering issues.
-            var s3Enabled = config.GetValue<bool>("S3:ENABLED");
-            logger.LogWarning("S3StorageService is null but S3:ENABLED config is {S3Enabled}", s3Enabled);
-            throw new CoflnetException("export_storage_disabled", "S3 export storage is not enabled");
-        }
+            throw new CoflnetException("export_storage_disabled", "Export storage is not enabled");
 
-        logger.LogInformation(
-            "Exporting job {JobId} for {Email}: {Tag} {Start}..{End}",
-            request.JobId,
-            request.ByEmail,
-            request.ItemTag,
-            request.Start,
-            request.End);
+        logger.LogInformation("Exporting job {JobId}: {Tag} {Start}..{End}", request.JobId, request.ItemTag, request.Start, request.End);
 
         if (request.End <= request.Start)
-        {
             throw new CoflnetException("invalid_time_range", "End has to be after start");
-        }
-
         if (request.End > DateTime.UtcNow.AddMinutes(5))
-        {
             throw new CoflnetException("end_in_future", "End time may not be in the future");
-        }
 
-        var filters = (request.Filters ?? new Dictionary<string, string>())
-            .Where(kv => kv.Key != "EndAfter" && kv.Key != "EndBefore")
-            .ToDictionary(k => k.Key, v => v.Value);
-
-        var users = (request.Users ?? new List<string>())
-            .Where(u => !string.IsNullOrWhiteSpace(u))
-            .Select(u => u.Trim().ToLowerInvariant())
-            .ToHashSet();
-
-        var columns = BuildColumns(request.Columns);
-        var builder = new StringBuilder();
-        builder.AppendLine(string.Join(',', columns.Select(c => c.Name)));
-
-        var rowCount = 0;
-        await foreach (var auction in queryService.GetFiltered(request.ItemTag, filters, request.Start, request.End, int.MaxValue))
+        var writer = new ExportCsvWriter(request.Columns)
         {
-            if (request.AbortRequested)
-            {
-                throw new OperationCanceledException("Export aborted by user");
-            }
+            Filter = queryService.CompileFilter(ItemFilters(request.Filters)),
+            Users = (request.Users ?? new List<string>())
+                .Where(u => !string.IsNullOrWhiteSpace(u))
+                .Select(ExportCsvWriter.Normalize)
+                .ToHashSet(),
+            UniqueItems = request.Flags.HasFlag(ExportFlags.UniqueItems),
+        };
 
-            if (users.Count > 0 && !MatchesUserFilter(auction, users))
+        var key = ExportRetention.Key(request.JobId, DateTime.UtcNow);
+        var fileName = ExportRetention.FileName(request.ItemTag, request.Start, request.End);
+        var months = new MonthTally();
+        var source = new ExportRowSource(archive, live)
+        {
+            OnMonth = (_, fromArchive) =>
             {
-                continue;
+                if (fromArchive)
+                    months.FromArchive++;
+                else
+                    months.FromLive++;
+            },
+        };
+        int rowCount;
+        long bytes;
+        await using (var upload = new MultipartUploadStream(s3, key, CsvContentType, ExportRetention.ContentDisposition(fileName), partSize, ct))
+        {
+            await using (var text = new StreamWriter(upload, new UTF8Encoding(false), 64 * 1024, leaveOpen: true))
+            {
+                rowCount = await writer.WriteAsync(source.ReadSoldAsync(request.ItemTag, request.Start, request.End, ct), text, ct);
             }
-
-            builder.AppendLine(string.Join(',', columns.Select(c => EscapeCsv(c.Value(auction)))));
-            rowCount++;
+            await upload.CompleteAsync();
+            bytes = upload.BytesWritten;
         }
-
-        var key = $"exports/{request.ByEmail}/{request.RequestedAt:yyyy-MM-dd}/{request.JobId:N}.csv";
-        var bytes = Encoding.UTF8.GetBytes(builder.ToString());
-        await s3.PutBlob(key, bytes, "text/csv", ct);
 
         request.S3Key = key;
-        request.SignedUrl = s3.GetSignedDownloadUrl(key, signedUrlDuration);
-        request.SignedUrlExpiresAt = DateTime.UtcNow.Add(signedUrlDuration);
+        request.SignedUrl = null;
+        request.SignedUrlExpiresAt = null;
         request.Status = ExportStatus.Done;
         request.RowCount = rowCount;
         request.Error = null;
         request.CompletedAt = DateTime.UtcNow;
         await Save(request);
 
-        logger.LogInformation("Completed export job {JobId}: {Rows} rows", request.JobId, rowCount);
+        logger.LogInformation("Completed export job {JobId}: {Rows} rows, {Bytes} bytes, {ArchiveMonths} months from the archive, {LiveMonths} from Scylla",
+            request.JobId, rowCount, bytes, months.FromArchive, months.FromLive);
 
         try
         {
-            await SendExportSuccessToDiscord(request);
+            await SendExportSuccessToDiscord(WithDownloadLink(request, DateTime.UtcNow, Sign));
         }
         catch (Exception ex)
         {
@@ -198,37 +226,47 @@ public class ExportService : BackgroundService
 
     public async Task<ExportRequest> RequestExport(ExportRequest request)
     {
-        request.ByEmail = (request.ByEmail ?? string.Empty).Trim().ToLowerInvariant();
+        request.ByEmail = NormalizeEmail(request.ByEmail);
         if (string.IsNullOrWhiteSpace(request.ByEmail))
-        {
             throw new CoflnetException("missing_email", "ByEmail is required");
-        }
 
         request.ItemTag = request.ItemTag?.Trim();
         if (string.IsNullOrWhiteSpace(request.ItemTag))
-        {
             throw new CoflnetException("missing_item", "ItemTag is required");
-        }
 
-        request.JobId = request.JobId == Guid.Empty ? Guid.NewGuid() : request.JobId;
-        request.RequestedAt = request.RequestedAt == default ? DateTime.UtcNow : request.RequestedAt;
+        request.DiscordWebhookUrl = string.IsNullOrWhiteSpace(request.DiscordWebhookUrl) ? null : request.DiscordWebhookUrl.Trim();
+        if (request.DiscordWebhookUrl != null && !IsDiscordWebhook(request.DiscordWebhookUrl))
+            throw new CoflnetException("invalid_webhook", "The Discord webhook url has to start with https://discord.com/api/webhooks/");
+
+        // columns are checked now, not when the job runs
+        _ = new ExportCsvWriter(request.Columns);
+
+        request.JobId = Guid.NewGuid();
+        request.RequestedAt = DateTime.UtcNow;
 
         if (request.Start == default && request.Filters?.TryGetValue("EndAfter", out var startUnix) == true)
-        {
-            request.Start = DateTimeOffset.FromUnixTimeSeconds(long.Parse(startUnix)).UtcDateTime;
-        }
+            request.Start = FromUnix(startUnix, "EndAfter");
         if (request.End == default && request.Filters?.TryGetValue("EndBefore", out var endUnix) == true)
-        {
-            request.End = DateTimeOffset.FromUnixTimeSeconds(long.Parse(endUnix)).UtcDateTime;
-        }
+            request.End = FromUnix(endUnix, "EndBefore");
 
         if (request.Start == default || request.End == default)
-        {
             throw new CoflnetException("missing_time_range", "Start and End are required");
-        }
+        if (request.End <= request.Start)
+            throw new CoflnetException("invalid_time_range", "End has to be after start");
+
+        var active = (await GetScheduled(request.ByEmail)).Sum(Weight);
+        if (active + Weight(request) > MaxActivePerUser)
+            throw new CoflnetException("too_many_exports",
+                $"You can have {MaxActivePerUser} exports waiting or running at once (a full auction export counts as {FullWeight}), please wait until one finished");
 
         request.Status = ExportStatus.Pending;
         request.AbortRequested = false;
+        request.S3Key = null;
+        request.SignedUrl = null;
+        request.SignedUrlExpiresAt = null;
+        request.RowCount = 0;
+        request.CompletedAt = null;
+        request.Error = null;
 
         await Save(request);
         knownJobs[request.JobId] = request;
@@ -246,11 +284,13 @@ public class ExportService : BackgroundService
         return request;
     }
 
+    /// <summary>Every job of the user, newest first; finished ones carry a freshly signed download link until they expire.</summary>
     public async Task<IEnumerable<ExportRequest>> GetJobs(string email)
     {
         var normalized = NormalizeEmail(email);
         var jobs = await exportJobs.Where(r => r.ByEmail == normalized).ExecuteAsync();
-        return jobs.OrderByDescending(j => j.RequestedAt);
+        var now = DateTime.UtcNow;
+        return jobs.OrderByDescending(j => j.RequestedAt).Select(j => WithDownloadLink(j, now, Sign)).ToList();
     }
 
     public async Task<IEnumerable<ExportRequest>> GetScheduled(string email)
@@ -272,56 +312,187 @@ public class ExportService : BackgroundService
     {
         var job = await GetJob(email, jobId);
         if (job == null)
-        {
             throw new CoflnetException("not_found", "Export job not found");
-        }
 
-        if (job.Status == ExportStatus.Done || job.Status == ExportStatus.Deleted)
-        {
-            throw new CoflnetException("not_abortable", "Completed exports cannot be aborted");
-        }
+        if (job.Status != ExportStatus.Pending && job.Status != ExportStatus.InProgress)
+            throw new CoflnetException("not_abortable", "Only waiting or running exports can be aborted");
 
         job.AbortRequested = true;
-        if (job.Status == ExportStatus.Pending)
+        if (knownJobs.TryGetValue(jobId, out var local))
+            local.AbortRequested = true;
+        if (running.TryGetValue(jobId, out var cancel))
         {
-            job.Status = ExportStatus.Aborted;
-            job.CompletedAt = DateTime.UtcNow;
+            // Run() saves Aborted once the export stopped
+            cancel.Cancel();
+            return;
         }
 
+        job.Status = ExportStatus.Aborted;
+        job.CompletedAt = DateTime.UtcNow;
+        if (local != null)
+        {
+            local.Status = job.Status;
+            local.CompletedAt = job.CompletedAt;
+        }
         await Save(job);
-        knownJobs[job.JobId] = job;
     }
 
     public async Task DeleteExport(string email, Guid jobId)
     {
         if (s3 == null)
-        {
-            throw new CoflnetException("export_storage_disabled", "S3 export storage is not enabled");
-        }
+            throw new CoflnetException("export_storage_disabled", "Export storage is not enabled");
 
         var job = await GetJob(email, jobId);
         if (job == null)
-        {
             throw new CoflnetException("not_found", "Export job not found");
-        }
 
         if (job.Status == ExportStatus.InProgress || job.Status == ExportStatus.Pending)
-        {
             throw new CoflnetException("job_active", "Abort scheduled export before deleting");
-        }
 
         if (!string.IsNullOrWhiteSpace(job.S3Key))
-        {
             await s3.DeleteBlob(job.S3Key);
-        }
 
         job.SignedUrl = null;
         job.SignedUrlExpiresAt = null;
         job.Status = ExportStatus.Deleted;
-        job.CompletedAt = DateTime.UtcNow;
+        job.CompletedAt ??= DateTime.UtcNow;
 
         await Save(job);
         knownJobs[job.JobId] = job;
+    }
+
+    /// <summary>
+    /// <paramref name="job"/> with <see cref="ExportRequest.SignedUrl"/> signed for the time left and <see cref="ExportRequest.SignedUrlExpiresAt"/>
+    /// set to when the file expires; both null unless the job is done and has a file. The stored S3 key is not returned.
+    /// </summary>
+    internal static ExportRequest WithDownloadLink(ExportRequest job, DateTime now, Func<string, TimeSpan, string> sign)
+    {
+        job.SignedUrl = null;
+        job.SignedUrlExpiresAt = null;
+        if (job.Status == ExportStatus.Done && job.CompletedAt != null && !string.IsNullOrEmpty(job.S3Key))
+        {
+            job.SignedUrlExpiresAt = ExportRetention.ExpiresAt(job.CompletedAt.Value);
+            var left = ExportRetention.RemainingAt(job.CompletedAt.Value, now);
+            if (left != null && sign != null)
+                job.SignedUrl = sign(job.S3Key, left.Value);
+        }
+        return job;
+    }
+
+    /// <summary>The filters of a job without the time range, which the export reads as <see cref="ExportRequest.Start"/>/<see cref="ExportRequest.End"/>.</summary>
+    internal static Dictionary<string, string> ItemFilters(Dictionary<string, string> filters)
+        => (filters ?? new Dictionary<string, string>())
+            .Where(kv => !kv.Key.Trim().Equals("EndAfter", StringComparison.OrdinalIgnoreCase)
+                      && !kv.Key.Trim().Equals("EndBefore", StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+
+    /// <summary>Only Discord webhooks are called: anything else would let a user make this service request any url.</summary>
+    internal static bool IsDiscordWebhook(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+        var host = uri.Host.ToLowerInvariant();
+        if (host != "discord.com" && host != "discordapp.com" && host != "ptb.discord.com" && host != "canary.discord.com")
+            return false;
+        return uri.AbsolutePath.StartsWith("/api/webhooks/", StringComparison.Ordinal);
+    }
+
+    /// <summary>The message stored for a failed job: the message of our own errors, a generic text for anything unexpected.</summary>
+    internal static string UserFacingError(Exception e) => e is CoflnetException
+        ? e.Message
+        : "The export failed unexpectedly, please try again later or contact support with the export id";
+
+    private static DateTime FromUnix(string value, string name)
+    {
+        if (!long.TryParse(value, out var seconds))
+            throw new CoflnetException("invalid_params", $"{name} has to be a unix timestamp in seconds");
+        try
+        {
+            return DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            throw new CoflnetException("invalid_params", $"{name} is out of range");
+        }
+    }
+
+    private string Sign(string key, TimeSpan duration) => s3?.GetSignedDownloadUrl(key, duration);
+
+    /// <summary>
+    /// Queues the jobs that were pending when the service stopped, and runs interrupted ones (InProgress) once more;
+    /// a job interrupted a second time fails, so an export that kills the service can not loop.
+    /// </summary>
+    private async Task RecoverAfterDelay(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await Task.Delay(recoveryDelay, stoppingToken);
+            var jobs = (await exportJobs.ExecuteAsync())
+                .Where(j => j.Status == ExportStatus.Pending || j.Status == ExportStatus.InProgress)
+                .OrderBy(j => j.RequestedAt)
+                .ToList();
+            foreach (var job in jobs)
+            {
+                if (knownJobs.ContainsKey(job.JobId))
+                    continue;
+                if (job.Status == ExportStatus.InProgress)
+                {
+                    if (job.Error == InterruptedMarker)
+                    {
+                        job.Status = ExportStatus.Failed;
+                        job.Error = "The export was interrupted twice, please start it again with a shorter time range";
+                        job.CompletedAt = DateTime.UtcNow;
+                        await Save(job);
+                        continue;
+                    }
+                    job.Status = ExportStatus.Pending;
+                    job.Error = InterruptedMarker;
+                    await Save(job);
+                }
+                knownJobs[job.JobId] = job;
+                pendingJobs.Enqueue(job.JobId);
+            }
+            logger.LogInformation("Recovered {Count} export jobs", jobs.Count);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Could not recover export jobs");
+        }
+    }
+
+    /// <summary>Hourly: deletes export files past <see cref="ExportRetention.DeleteAfter"/>.</summary>
+    private async Task DeleteExpiredLoop(CancellationToken stoppingToken)
+    {
+        if (s3 == null)
+            return;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var now = DateTime.UtcNow;
+                var keys = await s3.ListBlobs(ExportRetention.Prefix, stoppingToken);
+                var deleted = 0;
+                foreach (var key in keys.Where(k => ExportRetention.IsDeletable(k, now)))
+                {
+                    await s3.DeleteBlob(key, stoppingToken);
+                    deleted++;
+                }
+                if (deleted > 0)
+                    logger.LogInformation("Deleted {Count} expired export files", deleted);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                logger.LogError(e, "Could not delete expired export files");
+            }
+            await Task.Delay(TimeSpan.FromHours(1), stoppingToken).ContinueWith(_ => { });
+        }
     }
 
     private async Task<ExportRequest> GetJob(string email, Guid jobId)
@@ -330,127 +501,53 @@ public class ExportService : BackgroundService
         return jobs.FirstOrDefault(j => j.JobId == jobId);
     }
 
-    private Task Save(ExportRequest request)
-    {
-        return exportJobs.Insert(request).ExecuteAsync();
-    }
+    /// <summary>Stores the job; download links are signed on read and never stored.</summary>
+    private Task Save(ExportRequest request) => exportJobs.Insert(request.ForStorage()).ExecuteAsync();
 
     private static string NormalizeEmail(string email) => (email ?? string.Empty).Trim().ToLowerInvariant();
 
     private async Task SendDiscordWebhook(string webhookUrl, string content, string context)
     {
-        if (string.IsNullOrWhiteSpace(webhookUrl))
+        if (string.IsNullOrWhiteSpace(webhookUrl) || !IsDiscordWebhook(webhookUrl))
             return;
-        var client = new RestClient();
+        var client = new RestClient(new RestClientOptions { FollowRedirects = false, Timeout = TimeSpan.FromSeconds(20) });
         var webhookRequest = new RestRequest(webhookUrl, Method.Post);
         var payloadJson = JsonConvert.SerializeObject(new { content });
         webhookRequest.AddParameter("payload_json", payloadJson, ParameterType.RequestBody);
         var response = await client.ExecuteAsync(webhookRequest);
         if (!response.IsSuccessful)
         {
-            logger.LogError(
-                "Failed to send {Context} webhook: {Status} {Error}",
-                context,
-                response.StatusCode,
-                response.ErrorMessage);
+            logger.LogError("Failed to send {Context} webhook: {Status} {Error}", context, response.StatusCode, response.ErrorMessage);
         }
     }
 
     private Task SendExportQueuedToDiscord(ExportRequest request)
     {
-        var content = $"Export request for {request.ItemTag} queued\nUser: {request.ByEmail}\nJob: {request.JobId}";
+        var content = $"Export of {request.ItemTag} queued (job {request.JobId}). Follow it on https://sky.coflnet.com/exports";
         return SendDiscordWebhook(request.DiscordWebhookUrl, content, "queued");
     }
 
     private Task SendExportSuccessToDiscord(ExportRequest request)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"Export finished for {request.ItemTag}");
-        sb.AppendLine($"User: {request.ByEmail}");
-        sb.AppendLine($"Status: {request.Status}");
-        sb.AppendLine($"Rows: {request.RowCount}");
+        sb.AppendLine($"Export of {request.ItemTag} finished: {request.RowCount} rows");
         if (!string.IsNullOrEmpty(request.SignedUrl))
-            sb.AppendLine($"Download: {request.SignedUrl}");
+            sb.AppendLine($"Download (until <t:{new DateTimeOffset(request.SignedUrlExpiresAt.Value).ToUnixTimeSeconds()}:f>): {request.SignedUrl}");
+        sb.AppendLine("All your exports: https://sky.coflnet.com/exports");
         return SendDiscordWebhook(request.DiscordWebhookUrl, sb.ToString(), "success");
     }
 
-    private Task SendExportFailureToDiscord(ExportRequest request, Exception e)
+    private Task SendExportFailureToDiscord(ExportRequest request)
     {
-        var sb = new StringBuilder();
-        sb.AppendLine($"Export failed for {request.ItemTag}");
-        sb.AppendLine($"User: {request.ByEmail}");
-        sb.AppendLine($"Status: {request.Status}");
-        sb.AppendLine($"Error: {e.Message}");
-        if (!string.IsNullOrEmpty(e.StackTrace))
-        {
-            var firstLine = e.StackTrace.Split('\n').FirstOrDefault()?.Trim();
-            if (!string.IsNullOrEmpty(firstLine))
-                sb.AppendLine($"Trace: {firstLine}");
-        }
-        return SendDiscordWebhook(request.DiscordWebhookUrl, sb.ToString(), "failure");
+        var content = $"Export of {request.ItemTag} failed (job {request.JobId}): {request.Error}";
+        return SendDiscordWebhook(request.DiscordWebhookUrl, content, "failure");
     }
 
-    private static bool MatchesUserFilter(SaveAuction auction, HashSet<string> users)
+    /// <summary>Counts the months an export read from each store, for the completion log line.</summary>
+    private sealed class MonthTally
     {
-        if (!string.IsNullOrWhiteSpace(auction.AuctioneerId) && users.Contains(auction.AuctioneerId.ToLowerInvariant()))
-        {
-            return true;
-        }
-
-        foreach (var bid in auction.Bids ?? new List<SaveBids>())
-        {
-            if (!string.IsNullOrWhiteSpace(bid.Bidder) && users.Contains(bid.Bidder.ToLowerInvariant()))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string EscapeCsv(string value)
-    {
-        value ??= string.Empty;
-        var escaped = value.Replace("\"", "\"\"");
-        if (escaped.Contains(',') || escaped.Contains('"') || escaped.Contains('\n') || escaped.Contains('\r'))
-        {
-            return $"\"{escaped}\"";
-        }
-
-        return escaped;
-    }
-
-    private static List<(string Name, Func<SaveAuction, string> Value)> BuildColumns(List<string> columns)
-    {
-        var mapping = new Dictionary<string, Func<SaveAuction, string>>(StringComparer.OrdinalIgnoreCase)
-        {
-            { "uuid", a => a.Uuid.ToString() },
-            { "itemTag", a => a.Tag ?? string.Empty },
-            { "itemName", a => a.ItemName ?? string.Empty },
-            { "highestBidAmount", a => a.HighestBidAmount.ToString() },
-            { "bin", a => a.Bin.ToString() },
-            { "endedAt", a => a.End.ToString("O") },
-            { "startedAt", a => a.Start.ToString("O") },
-            { "sellerUuid", a => a.AuctioneerId ?? string.Empty },
-            { "highestBidderUuid", a => a.Bids?.OrderByDescending(b => b.Amount).FirstOrDefault()?.Bidder ?? string.Empty },
-            { "itemUid", a => a.FlatenedNBT.GetValueOrDefault("uid")?.ToString() ?? string.Empty },
-        };
-
-        var requested = columns == null || columns.Count == 0
-            ? new List<string> { "uuid", "itemTag", "itemName", "highestBidAmount", "bin", "startedAt", "endedAt", "sellerUuid", "highestBidderUuid", "itemUid" }
-            : columns;
-
-        var result = new List<(string Name, Func<SaveAuction, string> Value)>();
-        foreach (var column in requested)
-        {
-            if (!mapping.TryGetValue(column, out var selector))
-            {
-                throw new CoflnetException("invalid_column", $"Invalid column {column}");
-            }
-            result.Add((column, selector));
-        }
-
-        return result;
+        public int FromArchive;
+        public int FromLive;
     }
 
     public class ExportRequest
@@ -474,6 +571,15 @@ public class ExportService : BackgroundService
         public DateTime? CompletedAt { get; set; }
         public string Error { get; set; }
         public string DiscordWebhookUrl { get; set; }
+
+        /// <summary>A copy without the signed link, which is only ever computed on read.</summary>
+        internal ExportRequest ForStorage()
+        {
+            var copy = (ExportRequest)MemberwiseClone();
+            copy.SignedUrl = null;
+            copy.SignedUrlExpiresAt = null;
+            return copy;
+        }
     }
 
     public enum ExportStatus

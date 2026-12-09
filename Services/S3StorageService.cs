@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Coflnet.Sky.Auctions.Services;
 
-public class S3StorageService
+public class S3StorageService : IExportBlobTarget
 {
     private readonly IAmazonS3 client;
     private readonly string bucketName;
@@ -83,6 +83,81 @@ public class S3StorageService
             UseChunkEncoding = false,
             ContentType = contentType
         };
+        await client.PutObjectAsync(request, ct);
+    }
+
+    /// <inheritdoc/>
+    public async Task<string> StartMultipartAsync(string key, string contentType, string contentDisposition, CancellationToken ct)
+    {
+        var request = new InitiateMultipartUploadRequest
+        {
+            BucketName = bucketName,
+            Key = key,
+            ContentType = contentType,
+        };
+        if (contentDisposition != null)
+            request.Headers.ContentDisposition = contentDisposition;
+        var response = await client.InitiateMultipartUploadAsync(request, ct);
+        return response.UploadId;
+    }
+
+    /// <inheritdoc/>
+    public async Task<string> UploadPartAsync(string key, string uploadId, int partNumber, byte[] data, int length, CancellationToken ct)
+    {
+        using var stream = new MemoryStream(data, 0, length, writable: false);
+        var response = await client.UploadPartAsync(new UploadPartRequest
+        {
+            BucketName = bucketName,
+            Key = key,
+            UploadId = uploadId,
+            PartNumber = partNumber,
+            InputStream = stream,
+            PartSize = length,
+            // same as PutBlob: R2 does not take aws-chunked payloads
+            UseChunkEncoding = false,
+        }, ct);
+        return response.ETag;
+    }
+
+    /// <inheritdoc/>
+    public async Task CompleteMultipartAsync(string key, string uploadId, IReadOnlyList<KeyValuePair<int, string>> parts, CancellationToken ct)
+    {
+        var request = new CompleteMultipartUploadRequest
+        {
+            BucketName = bucketName,
+            Key = key,
+            UploadId = uploadId,
+        };
+        foreach (var part in parts)
+            request.PartETags.Add(new PartETag(part.Key, part.Value));
+        await client.CompleteMultipartUploadAsync(request, ct);
+    }
+
+    /// <inheritdoc/>
+    public async Task AbortMultipartAsync(string key, string uploadId, CancellationToken ct)
+    {
+        await client.AbortMultipartUploadAsync(new AbortMultipartUploadRequest
+        {
+            BucketName = bucketName,
+            Key = key,
+            UploadId = uploadId,
+        }, ct);
+    }
+
+    /// <inheritdoc/>
+    public async Task PutAsync(string key, byte[] data, int length, string contentType, string contentDisposition, CancellationToken ct)
+    {
+        using var stream = new MemoryStream(data, 0, length, writable: false);
+        var request = new PutObjectRequest
+        {
+            BucketName = bucketName,
+            Key = key,
+            InputStream = stream,
+            UseChunkEncoding = false,
+            ContentType = contentType,
+        };
+        if (contentDisposition != null)
+            request.Headers.ContentDisposition = contentDisposition;
         await client.PutObjectAsync(request, ct);
     }
 

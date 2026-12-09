@@ -92,9 +92,15 @@ Each file contains an array of `PlayerParticipationEntry`:
 ]
 ```
 
-### API Endpoints for Player Export
+### Item Archive Export (`/export/jobs`)
 
-#### Request Export (CSV)
+`ExportService` runs one export at a time. It reads the sold auctions of a tag month by month, newest first: a month the archive v2
+has (`GetMonthsAsync`) is read only from the archive (R2 blocks through `ArchivedAuctionReader`, opted-out players masked), any other
+month (the live window) from Scylla. A failing month fails the job instead of being left out. Rows are filtered with the item filters,
+the optional `Users` (seller or any bidder) and the `UniqueItems` flag (only the newest sale of each item uid), and written as CSV into a
+multipart upload (`MultipartUploadStream`, `S3:ExportPartSizeBytes`, default 16 MiB, equal part sizes as R2 needs), so memory holds one part.
+
+#### Request
 
 ```http
 POST /export/jobs
@@ -103,34 +109,32 @@ Content-Type: application/json
 {
   "ByEmail": "user@example.com",
   "ItemTag": "HYPERION",
-  "Start": "2024-01-01T00:00:00Z",
-  "End": "2024-03-01T00:00:00Z",
-  "Users": ["player-uuid-1", "player-uuid-2"],
-  "Filters": {
-    "Reforge": "Heroic"
-  },
-  "Columns": ["Uuid", "End", "Price", "Seller", "Buyer"]
+  "Start": "2019-07-01T00:00:00Z",
+  "End": "2026-12-01T00:00:00Z",
+  "Users": ["player-uuid-1"],
+  "Filters": { "Reforge": "Heroic" },
+  "Flags": "UniqueItems",
+  "Columns": ["full"],
+  "DiscordWebhookUrl": "https://discord.com/api/webhooks/..."
 }
 ```
 
-Response:
-```json
-{
-  "JobId": "abc123...",
-  "Status": "Pending",
-  "SignedUrl": null
-}
-```
+- `Start`/`End` may instead come from the `EndAfter`/`EndBefore` filters (unix seconds). The range is read as [Start, End).
+- `Columns`: column names (`uuid, itemTag, itemName, highestBidAmount, bin, startedAt, endedAt, sellerUuid, highestBidderUuid, itemUid` by
+  default), or `["full"]` for full auctions (like the bazaar's full order book): every bid, enchantments, flattened nbt, coop, profile and the
+  item bytes as base64 (`ExportCsvWriter.FullColumns`).
+- A user may have exports of weight 4 waiting or running (a full export weighs 2), otherwise `too_many_exports`.
+- `DiscordWebhookUrl` is optional and must be a `https://discord.com/api/webhooks/...` url (`invalid_webhook`); nothing else is called.
 
-#### Check Export Status
+#### Files, links and expiry
 
-```http
-GET /export/jobs/{email}
-```
-
-#### Download Export (when complete)
-
-The `SignedUrl` field in the response provides a pre-signed URL valid for 24 hours.
+- Key: `exports/{yyyy-MM-dd}/{jobId}.csv` (day the export started, no email), stored with a `Content-Disposition` file name
+  `TAG_start_end.csv`.
+- `GET /export/jobs/{email}` returns the jobs newest first. A `Done` job carries a `SignedUrl` signed on that read for the time left until
+  `SignedUrlExpiresAt` = completion + 7 days (the SigV4 maximum); the link is never stored. After that it is null.
+- Files are deleted hourly once their key day is 9 days old (also the older `exports/{email}/{day}/` keys).
+- After a restart, pending jobs are queued again and a job that was running is run once more (`EXPORT:RecoveryDelaySeconds`, default 120,
+  waits out the old pod of a rolling update); interrupted a second time it fails.
 
 ### Programmatic Player Auction Retrieval
 

@@ -1,0 +1,554 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Coflnet.Sky.Auctions.Archive;
+using Coflnet.Sky.Core;
+using Coflnet.Sky.Core.Archive;
+using Microsoft.Extensions.Logging.Abstractions;
+using NUnit.Framework;
+using static Coflnet.Sky.Auctions.Services.ExportService;
+
+namespace Coflnet.Sky.Auctions.Services;
+
+public class ExportRetentionTests
+{
+    private static readonly Guid Job = Guid.Parse("0123456789abcdef0123456789abcdef");
+
+    [Test]
+    public void KeyHasTheDayAndJobButNoEmail()
+    {
+        Assert.That(ExportRetention.Key(Job, new DateTime(2026, 12, 9, 23, 0, 0, DateTimeKind.Utc)),
+            Is.EqualTo("exports/2026-12-09/0123456789abcdef0123456789abcdef.csv"));
+    }
+
+    [Test]
+    public void LinkIsSignedForTheTimeLeftAndNeverLongerThanSevenDays()
+    {
+        var done = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+        Assert.That(ExportRetention.RemainingAt(done, done), Is.EqualTo(TimeSpan.FromDays(7)));
+        Assert.That(ExportRetention.RemainingAt(done, done.AddDays(6)), Is.EqualTo(TimeSpan.FromDays(1)));
+        Assert.That(ExportRetention.RemainingAt(done, done.AddDays(7)), Is.Null);
+        // a clock behind the completion time must not ask for more than SigV4 allows
+        Assert.That(ExportRetention.RemainingAt(done, done.AddHours(-3)), Is.EqualTo(TimeSpan.FromDays(7)));
+    }
+
+    [Test]
+    public void FilesAreDeletedNineDaysAfterTheirKeyDayInBothKeyLayouts()
+    {
+        var now = new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc);
+        Assert.That(ExportRetention.IsDeletable("exports/2026-12-10/x.csv", now), Is.True);
+        Assert.That(ExportRetention.IsDeletable("exports/2026-12-11/x.csv", now), Is.False);
+        Assert.That(ExportRetention.IsDeletable("exports/someone@example.com/2026-11-01/x.csv", now), Is.True);
+        Assert.That(ExportRetention.IsDeletable("exports/no-date/x.csv", now), Is.False);
+        Assert.That(ExportRetention.IsDeletable("auctions/v2/2020-01-01/x", now), Is.False);
+    }
+
+    [Test]
+    public void FileNameKeepsOnlySafeCharacters()
+    {
+        var start = new DateTime(2019, 7, 1, 0, 0, 0, DateTimeKind.Utc);
+        var end = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
+        Assert.That(ExportRetention.FileName("PET_ENDER_DRAGON", start, end), Is.EqualTo("PET_ENDER_DRAGON_2019-07-01_2026-12-09.csv"));
+        Assert.That(ExportRetention.FileName("a\"b;\r\nc/..", start, end), Is.EqualTo("abc_2019-07-01_2026-12-09.csv"));
+        Assert.That(ExportRetention.FileName("\"", start, end), Does.StartWith("export_"));
+    }
+}
+
+public class ExportRowSourceTests
+{
+    private const string Tag = "HYPERION";
+
+    private class FakeArchive : IExportArchive
+    {
+        public HashSet<int> Months = new();
+        public List<(int Month, DateTime From, DateTime To)> Reads = new();
+        public Exception FailOn;
+
+        public Task<IReadOnlyCollection<int>> ArchivedMonthsAsync(string tag, CancellationToken ct) => Task.FromResult<IReadOnlyCollection<int>>(Months);
+
+        public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.Yield();
+            Reads.Add((month, from, to));
+            if (FailOn != null)
+                throw FailOn;
+            yield return new SaveAuction { Uuid = "archive-" + month, End = to.AddSeconds(-1) };
+        }
+    }
+
+    private class FakeLive : IExportLive
+    {
+        public List<(DateTime From, DateTime To)> Reads = new();
+
+        public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.Yield();
+            Reads.Add((from, to));
+            yield return new SaveAuction { Uuid = "live-" + ArchiveMonths.MonthOf(from), End = to.AddSeconds(-1) };
+        }
+    }
+
+    private static DateTime Utc(int y, int m, int d) => new(y, m, d, 0, 0, 0, DateTimeKind.Utc);
+
+    private static async Task<List<string>> Read(ExportRowSource source, DateTime start, DateTime end, CancellationToken ct = default)
+    {
+        var result = new List<string>();
+        await foreach (var row in source.ReadSoldAsync(Tag, start, end, ct))
+            result.Add(row.Uuid);
+        return result;
+    }
+
+    [Test]
+    public async Task ArchivedMonthsComeFromTheArchiveAndTheRestFromScyllaNewestFirst()
+    {
+        var archive = new FakeArchive { Months = { 202609, 202610 } };
+        var live = new FakeLive();
+        var rows = await Read(new ExportRowSource(archive, live), Utc(2026, 9, 15), Utc(2026, 12, 9));
+
+        Assert.That(rows, Is.EqualTo(new[] { "live-202612", "live-202611", "archive-202610", "archive-202609" }));
+        Assert.That(archive.Reads[1], Is.EqualTo((202609, Utc(2026, 9, 15), Utc(2026, 10, 1))));
+        Assert.That(live.Reads[0], Is.EqualTo((Utc(2026, 12, 1), Utc(2026, 12, 9))));
+    }
+
+    [Test]
+    public async Task SevenYearsStartAtTheFirstMonthWithDataAndAnEndOnAMonthStartSkipsThatMonth()
+    {
+        var archive = new FakeArchive();
+        for (var m = 201901; m <= 202610; m = ArchiveMonths.Next(m))
+            archive.Months.Add(m);
+        var live = new FakeLive();
+        var rows = await Read(new ExportRowSource(archive, live), Utc(2010, 1, 1), Utc(2026, 11, 1));
+
+        Assert.That(live.Reads, Is.Empty);
+        Assert.That(rows.Count, Is.EqualTo(8 * 12 - 2));
+        Assert.That(rows.First(), Is.EqualTo("archive-202610"));
+        Assert.That(rows.Last(), Is.EqualTo("archive-201901"));
+    }
+
+    [Test]
+    public async Task WithoutArchiveEveryMonthIsReadFromScylla()
+    {
+        var live = new FakeLive();
+        var rows = await Read(new ExportRowSource(null, live), Utc(2026, 10, 20), Utc(2026, 11, 2));
+        Assert.That(rows, Is.EqualTo(new[] { "live-202611", "live-202610" }));
+    }
+
+    [Test]
+    public void AFailingArchiveMonthFailsTheExport()
+    {
+        var archive = new FakeArchive { Months = { 202010 }, FailOn = new InvalidDataException("missing part") };
+        var source = new ExportRowSource(archive, new FakeLive());
+        Assert.ThrowsAsync<InvalidDataException>(() => Read(source, Utc(2020, 10, 1), Utc(2020, 11, 1)));
+    }
+
+    [Test]
+    public async Task EmptyAndReversedRangesReadNothing()
+    {
+        var live = new FakeLive();
+        var source = new ExportRowSource(null, live);
+        Assert.That(await Read(source, Utc(2026, 1, 1), Utc(2026, 1, 1)), Is.Empty);
+        Assert.That(await Read(source, Utc(2026, 2, 1), Utc(2026, 1, 1)), Is.Empty);
+        Assert.That(await Read(source, Utc(2015, 1, 1), Utc(2018, 1, 1)), Is.Empty);
+        Assert.That(live.Reads, Is.Empty);
+    }
+
+    [Test]
+    public void CancellationStopsBetweenMonths()
+    {
+        using var cts = new CancellationTokenSource();
+        var source = new ExportRowSource(null, new FakeLive()) { OnMonth = (_, _) => cts.Cancel() };
+        Assert.CatchAsync<OperationCanceledException>(() => Read(source, Utc(2026, 1, 1), Utc(2026, 6, 1), cts.Token));
+    }
+}
+
+public class ReaderExportArchiveTests
+{
+    private const string Tag = "HYPERION";
+    private const int Sep = 202009;
+    private static readonly DateTime SepStart = new(2020, 9, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    private static string Uuid(long uid) => uid.ToString("x16").PadRight(32, '0');
+
+    private static SaveAuction Row(long uid, int day, long highestBid) => new()
+    {
+        Uuid = Uuid(uid),
+        UId = AuctionService.Instance.GetId(Uuid(uid)),
+        Tag = Tag,
+        ItemName = "Hyperion",
+        End = SepStart.AddDays(day),
+        Start = SepStart.AddDays(day - 1),
+        AuctioneerId = Uuid(9000),
+        StartingBid = 100,
+        HighestBidAmount = highestBid,
+        Count = 1,
+        Tier = Tier.LEGENDARY,
+        Category = Category.WEAPON,
+        ItemCreatedAt = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+        NbtData = new NbtData { data = new byte[] { 1, 2, 3 } },
+        Bids = highestBid > 0 ? new List<SaveBids> { new() { Bidder = Uuid(5000), Amount = highestBid, Timestamp = SepStart.AddDays(day - 1).AddHours(1) } } : new List<SaveBids>(),
+        Enchantments = new List<Enchantment>(),
+        NBTLookup = new List<NBTLookup>(),
+    };
+
+    [Test]
+    public async Task ReadsOnlySoldAuctionsOfTheRangeNewestFirst()
+    {
+        PlayerOptOut.ResetMemory();
+        var store = new InMemoryAuctionBlobStore();
+        var lookup = new InMemoryLocationLookup();
+        var rows = new[] { Row(1, 2, 500), Row(2, 5, 0), Row(3, 10, 700), Row(4, 20, 900), Row(5, 25, 300) };
+        var block = ArchivedAuctionBlock.FromAuctions(Tag, Sep, 0, ArchivedAuctionBlock.SourceMariaDb, rows);
+        await store.WriteBlockAsync(block);
+        await store.WriteIndexAsync(new ArchivedTagIndex { Tag = Tag }.Upsert(new ArchivedMonthEntry
+        {
+            Month = Sep, Parts = 1, Rows = rows.Length, SoldRows = 4, PartSha256 = new List<string> { block.Sha256() },
+            Source = ArchivedAuctionBlock.SourceMariaDb, VerifiedAt = SepStart.AddMonths(2),
+        }));
+        var archive = new ReaderExportArchive(new ArchivedAuctionReader(store, lookup, NullLogger.Instance));
+
+        Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new[] { Sep }));
+        var read = new List<SaveAuction>();
+        await foreach (var a in archive.ReadSoldAsync(Tag, Sep, SepStart.AddDays(2), SepStart.AddDays(20), default))
+            read.Add(a);
+        // day 20 is the exclusive end, day 5 is unsold
+        Assert.That(read.Select(a => a.HighestBidAmount), Is.EqualTo(new[] { 700L, 500L }));
+        Assert.That(read.All(a => a.FlatenedNBT != null), Is.True);
+    }
+
+    [Test]
+    public void ScyllaNbtLookupBecomesTheFlattenedNbtFiltersRead()
+    {
+        var auction = new ArchivedAuction
+        {
+            Row = new SaveAuction { Uuid = Uuid(1), NbtData = new NbtData { data = new byte[] { 1 } } },
+            Extras = new ScyllaAuctionExtras { NbtLookupStrings = new Dictionary<string, string> { ["uid"] = "abcdef123456", ["rarity_upgrades"] = "1" } },
+        };
+        var row = ReaderExportArchive.ToFilterable(auction);
+        Assert.That(row.FlatenedNBT["uid"], Is.EqualTo("abcdef123456"));
+        Assert.That(ExportCsvWriter.ItemUid(row), Is.EqualTo("abcdef123456"));
+    }
+}
+
+public class MultipartUploadStreamTests
+{
+    private const int Part = MultipartUploadStream.MinPartSize;
+
+    private class FakeTarget : IExportBlobTarget
+    {
+        public readonly List<string> Calls = new();
+        public readonly List<int> PartLengths = new();
+        public byte[] Put;
+        public int FailPart = -1;
+        public bool FailAbort;
+        public string ContentDisposition;
+
+        public Task<string> StartMultipartAsync(string key, string contentType, string contentDisposition, CancellationToken ct)
+        {
+            Calls.Add("start");
+            ContentDisposition = contentDisposition;
+            return Task.FromResult("upload-1");
+        }
+
+        public Task<string> UploadPartAsync(string key, string uploadId, int partNumber, byte[] data, int length, CancellationToken ct)
+        {
+            Calls.Add("part" + partNumber);
+            if (partNumber == FailPart)
+                throw new IOException("part failed");
+            PartLengths.Add(length);
+            return Task.FromResult("etag" + partNumber);
+        }
+
+        public Task CompleteMultipartAsync(string key, string uploadId, IReadOnlyList<KeyValuePair<int, string>> parts, CancellationToken ct)
+        {
+            Calls.Add("complete:" + string.Join(",", parts.Select(p => p.Key + "=" + p.Value)));
+            return Task.CompletedTask;
+        }
+
+        public Task AbortMultipartAsync(string key, string uploadId, CancellationToken ct)
+        {
+            Calls.Add("abort");
+            if (FailAbort)
+                throw new IOException("abort failed");
+            return Task.CompletedTask;
+        }
+
+        public Task PutAsync(string key, byte[] data, int length, string contentType, string contentDisposition, CancellationToken ct)
+        {
+            Calls.Add("put");
+            Put = data.Take(length).ToArray();
+            ContentDisposition = contentDisposition;
+            return Task.CompletedTask;
+        }
+    }
+
+    [Test]
+    public async Task SmallOutputIsOnePut()
+    {
+        var target = new FakeTarget();
+        await using (var stream = new MultipartUploadStream(target, "k", "text/csv", "attachment", Part, default))
+        {
+            await stream.WriteAsync(Encoding.UTF8.GetBytes("a,b\n"));
+            await stream.CompleteAsync();
+        }
+        Assert.That(target.Calls, Is.EqualTo(new[] { "put" }));
+        Assert.That(Encoding.UTF8.GetString(target.Put), Is.EqualTo("a,b\n"));
+        Assert.That(target.ContentDisposition, Is.EqualTo("attachment"));
+    }
+
+    [Test]
+    public async Task EveryPartButTheLastHasExactlyThePartSize()
+    {
+        var target = new FakeTarget();
+        var chunk = new byte[Part / 3 + 7];
+        long total = 0;
+        await using (var stream = new MultipartUploadStream(target, "k", "text/csv", null, Part, default))
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                await stream.WriteAsync(chunk);
+                total += chunk.Length;
+            }
+            await stream.CompleteAsync();
+            Assert.That(stream.BytesWritten, Is.EqualTo(total));
+        }
+        Assert.That(target.PartLengths.Take(target.PartLengths.Count - 1), Is.All.EqualTo(Part));
+        Assert.That(target.PartLengths.Sum(l => (long)l), Is.EqualTo(total));
+        Assert.That(target.Calls.First(), Is.EqualTo("start"));
+        Assert.That(target.Calls.Last(), Is.EqualTo("complete:1=etag1,2=etag2,3=etag3"));
+    }
+
+    [Test]
+    public async Task OutputOfExactlyOnePartCompletesWithThatPart()
+    {
+        var target = new FakeTarget();
+        await using (var stream = new MultipartUploadStream(target, "k", "text/csv", null, Part, default))
+        {
+            await stream.WriteAsync(new byte[Part]);
+            await stream.CompleteAsync();
+        }
+        Assert.That(target.Calls, Is.EqualTo(new[] { "start", "part1", "complete:1=etag1" }));
+    }
+
+    [Test]
+    public async Task AFailedPartAbortsOnDisposeAndNothingIsCompleted()
+    {
+        var target = new FakeTarget { FailPart = 2 };
+        await using (var stream = new MultipartUploadStream(target, "k", "text/csv", null, Part, default))
+        {
+            Assert.ThrowsAsync<IOException>(async () => await stream.WriteAsync(new byte[Part * 2]));
+        }
+        Assert.That(target.Calls, Is.EqualTo(new[] { "start", "part1", "part2", "abort" }));
+    }
+
+    [Test]
+    public async Task DisposingWithoutCompletingAbortsAndAFailingAbortDoesNotThrow()
+    {
+        var target = new FakeTarget { FailAbort = true };
+        var stream = new MultipartUploadStream(target, "k", "text/csv", null, Part, default);
+        await stream.WriteAsync(new byte[Part + 1]);
+        await stream.DisposeAsync();
+        Assert.That(target.Calls, Is.EqualTo(new[] { "start", "part1", "abort" }));
+        Assert.That(stream.AbortFailed, Is.True);
+        Assert.That(stream.CanWrite, Is.False);
+    }
+
+    [Test]
+    public void PartsBelowTheS3MinimumAreRefused()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MultipartUploadStream(new FakeTarget(), "k", "text/csv", null, Part - 1, default));
+    }
+}
+
+public class ExportCsvWriterTests
+{
+    private static SaveAuction Sold(string uuid, string itemUid, string seller = "seller", string bidder = "bidder", long price = 100)
+        => new()
+        {
+            Uuid = uuid,
+            Tag = "HYPERION",
+            ItemName = "Heroic, \"Hyperion\"",
+            HighestBidAmount = price,
+            StartingBid = 10,
+            Bin = true,
+            Start = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+            End = new DateTime(2020, 1, 2, 0, 0, 0, DateTimeKind.Utc),
+            AuctioneerId = seller,
+            Bids = new List<SaveBids>
+            {
+                new() { Bidder = "early", Amount = price / 2, Timestamp = new DateTime(2020, 1, 1, 1, 0, 0, DateTimeKind.Utc) },
+                new() { Bidder = bidder, Amount = price, Timestamp = new DateTime(2020, 1, 1, 2, 0, 0, DateTimeKind.Utc) },
+            },
+            Enchantments = new List<Enchantment> { new() { Type = Enchantment.EnchantmentType.sharpness, Level = 5 } },
+            FlatenedNBT = itemUid == null ? new Dictionary<string, string>() : new Dictionary<string, string> { ["uid"] = itemUid, ["b"] = "2", ["a"] = "1" },
+            NbtData = new NbtData { data = new byte[] { 1, 2, 3 } },
+            Coop = new List<string> { "m1", "m2" },
+        };
+
+    private static async IAsyncEnumerable<SaveAuction> Rows(params SaveAuction[] rows)
+    {
+        foreach (var row in rows)
+        {
+            await Task.Yield();
+            yield return row;
+        }
+    }
+
+    private static async Task<(int Count, string[] Lines)> Write(ExportCsvWriter writer, params SaveAuction[] rows)
+    {
+        var text = new StringWriter();
+        var count = await writer.WriteAsync(Rows(rows), text);
+        return (count, text.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    [Test]
+    public async Task DefaultColumnsWithQuotingAndTheHighestBidder()
+    {
+        var (count, lines) = await Write(new ExportCsvWriter(), Sold("u1", "abc"));
+        Assert.That(count, Is.EqualTo(1));
+        Assert.That(lines[0], Is.EqualTo("uuid,itemTag,itemName,highestBidAmount,bin,startedAt,endedAt,sellerUuid,highestBidderUuid,itemUid"));
+        Assert.That(lines[1], Is.EqualTo("u1,HYPERION,\"Heroic, \"\"Hyperion\"\"\",100,True,2020-01-01T00:00:00.0000000Z,2020-01-02T00:00:00.0000000Z,seller,bidder,abc"));
+    }
+
+    [Test]
+    public async Task OnlyLastSaleKeepsTheFirstRowOfEachItemAndEveryRowWithoutUid()
+    {
+        var writer = new ExportCsvWriter(new[] { "uuid" }) { UniqueItems = true };
+        var (count, lines) = await Write(writer, Sold("new", "abc"), Sold("old", "ABC"), Sold("other", "def"), Sold("s1", null), Sold("s2", null));
+        Assert.That(count, Is.EqualTo(4));
+        Assert.That(lines.Skip(1), Is.EqualTo(new[] { "new", "other", "s1", "s2" }));
+    }
+
+    [Test]
+    public async Task UsersMatchSellerOrAnyBidderAndFiltersApply()
+    {
+        var writer = new ExportCsvWriter(new[] { "uuid" })
+        {
+            Users = new HashSet<string> { ExportCsvWriter.Normalize("EARLY") },
+            Filter = a => a.HighestBidAmount >= 100,
+        };
+        var noEarly = Sold("x", "1");
+        noEarly.Bids.RemoveAt(0);
+        var (_, lines) = await Write(writer, Sold("cheap", "2", price: 50), Sold("ok", "3"), noEarly);
+        Assert.That(lines.Skip(1), Is.EqualTo(new[] { "ok" }));
+    }
+
+    [Test]
+    public async Task FullAuctionsHaveEveryBidEnchantmentNbtAndTheItemBytes()
+    {
+        Assert.That(ExportCsvWriter.Resolve(new[] { " FULL " }), Is.EqualTo(ExportCsvWriter.FullColumns));
+        var (_, lines) = await Write(new ExportCsvWriter(new[] { "full" }), Sold("u1", "abc"));
+        var header = lines[0].Split(',');
+        Assert.That(header, Is.EqualTo(ExportCsvWriter.FullColumns));
+        var row = lines[1];
+        Assert.That(row, Does.Contain("early:50:2020-01-01T01:00:00.0000000Z;bidder:100:2020-01-01T02:00:00.0000000Z"));
+        Assert.That(row, Does.Contain("sharpness:5"));
+        Assert.That(row, Does.Contain("a=1;b=2;uid=abc"));
+        Assert.That(row, Does.Contain("m1;m2"));
+        Assert.That(row, Does.EndWith(",AQID"));
+    }
+
+    [Test]
+    public void UnknownColumnsAreRejected()
+    {
+        var e = Assert.Throws<CoflnetException>(() => new ExportCsvWriter(new[] { "uuid", "password" }));
+        Assert.That(e.Slug, Is.EqualTo("invalid_column"));
+    }
+
+    [Test]
+    public void ACancelledExportStops()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var writer = new ExportCsvWriter(new[] { "uuid" }) { CancellationCheckInterval = 1 };
+        Assert.CatchAsync<OperationCanceledException>(() => writer.WriteAsync(Rows(Sold("a", "1")), new StringWriter(), cts.Token));
+    }
+}
+
+public class ExportServiceRuleTests
+{
+    private static ExportRequest Done(DateTime completed) => new()
+    {
+        JobId = Guid.NewGuid(),
+        Status = ExportStatus.Done,
+        CompletedAt = completed,
+        S3Key = "exports/2026-12-01/x.csv",
+        SignedUrl = "stale",
+    };
+
+    [Test]
+    public void DoneJobsGetALinkSignedForTheTimeLeft()
+    {
+        var completed = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        TimeSpan? signedFor = null;
+        var job = WithDownloadLink(Done(completed), completed.AddDays(2), (key, d) => { signedFor = d; return "https://signed/" + key; });
+        Assert.That(job.SignedUrl, Is.EqualTo("https://signed/exports/2026-12-01/x.csv"));
+        Assert.That(signedFor, Is.EqualTo(TimeSpan.FromDays(5)));
+        Assert.That(job.SignedUrlExpiresAt, Is.EqualTo(completed.AddDays(7)));
+    }
+
+    [Test]
+    public void ExpiredAndUnfinishedJobsHaveNoLink()
+    {
+        var completed = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var expired = WithDownloadLink(Done(completed), completed.AddDays(8), (_, _) => "x");
+        Assert.That(expired.SignedUrl, Is.Null);
+        Assert.That(expired.SignedUrlExpiresAt, Is.EqualTo(completed.AddDays(7)));
+
+        var failed = Done(completed);
+        failed.Status = ExportStatus.Failed;
+        Assert.That(WithDownloadLink(failed, completed, (_, _) => "x").SignedUrl, Is.Null);
+        Assert.That(failed.SignedUrlExpiresAt, Is.Null);
+    }
+
+    [Test]
+    public void StoredCopyHasNoLink()
+    {
+        var job = Done(DateTime.UtcNow);
+        job.SignedUrlExpiresAt = DateTime.UtcNow;
+        var stored = job.ForStorage();
+        Assert.That(stored.SignedUrl, Is.Null);
+        Assert.That(stored.SignedUrlExpiresAt, Is.Null);
+        Assert.That(job.SignedUrl, Is.EqualTo("stale"));
+    }
+
+    [TestCase("https://discord.com/api/webhooks/1/abc", true)]
+    [TestCase("https://discordapp.com/api/webhooks/1/abc", true)]
+    [TestCase("https://canary.discord.com/api/webhooks/1/abc", true)]
+    [TestCase("http://discord.com/api/webhooks/1/abc", false)]
+    [TestCase("https://discord.com.evil.example/api/webhooks/1", false)]
+    [TestCase("https://evil.example/?https://discord.com/api/webhooks/1", false)]
+    [TestCase("https://discord.com:8443/api/webhooks/1/abc", false)]
+    [TestCase("https://user@discord.com/api/webhooks/1/abc", false)]
+    [TestCase("https://discord.com/api/v9/users/@me", false)]
+    [TestCase("http://169.254.169.254/latest/meta-data", false)]
+    public void OnlyDiscordWebhooksAreCalled(string url, bool allowed)
+    {
+        Assert.That(IsDiscordWebhook(url), Is.EqualTo(allowed));
+    }
+
+    [Test]
+    public void TheTimeRangeIsNotAnItemFilterInAnySpelling()
+    {
+        var filters = ItemFilters(new Dictionary<string, string> { ["EndAfter"] = "1", ["endbefore"] = "2", [" ENDAFTER "] = "3", ["Rarity"] = "EPIC" });
+        Assert.That(filters.Keys, Is.EqualTo(new[] { "Rarity" }));
+    }
+
+    [Test]
+    public void FullExportsWeighDouble()
+    {
+        Assert.That(Weight(new ExportRequest()), Is.EqualTo(1));
+        Assert.That(Weight(new ExportRequest { Columns = new List<string> { "full" } }), Is.EqualTo(FullWeight));
+    }
+
+    [Test]
+    public void UnexpectedErrorsAreNotShownToUsers()
+    {
+        Assert.That(UserFacingError(new CoflnetException("end_in_future", "End time may not be in the future")), Is.EqualTo("End time may not be in the future"));
+        Assert.That(UserFacingError(new InvalidDataException("Part 3 of X is labelled Y")), Does.Not.Contain("Part 3"));
+    }
+}

@@ -130,6 +130,34 @@ public class QueryService
     }
 
     /// <summary>
+    /// Sold auctions of <paramref name="itemTag"/> in Scylla that ended in [<paramref name="from"/>, <paramref name="to"/>), newest time key first
+    /// and newest first within a time key. Unfiltered and without the legacy S3 blobs: the export reads archived months from the archive v2.
+    /// </summary>
+    internal async IAsyncEnumerable<SaveAuction> GetSoldFromScylla(string itemTag, DateTime from, DateTime to,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken ct = default)
+    {
+        var table = scyllaService.AuctionsTable;
+        var endKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, to);
+        var startKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, from);
+        for (var key = endKey; key >= startKey; key--)
+        {
+            ct.ThrowIfCancellationRequested();
+            var timeKey = key;
+            var rows = await table.Where(a => a.End >= from && a.End < to && a.IsSold && a.Tag == itemTag && a.TimeKey == timeKey).ExecuteAsync();
+            foreach (var row in rows.OrderByDescending(a => a.End))
+                yield return ScyllaService.CassandraToOld(row);
+        }
+    }
+
+    /// <summary>The item filter of <paramref name="filters"/> as a predicate (unknown filter names throw).</summary>
+    internal Func<SaveAuction, bool> CompileFilter(Dictionary<string, string> filters)
+    {
+        if (filters == null || filters.Count == 0)
+            return _ => true;
+        return filterService.GetMatchExpression(filters, false).Compile();
+    }
+
+    /// <summary>
     /// Gets the approximate date for a time key
     /// </summary>
     private static DateTime GetDateFromTimeKey(string tag, int timeKey)
