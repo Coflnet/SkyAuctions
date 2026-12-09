@@ -33,6 +33,13 @@ public sealed class ScyllaAuditSchema
         "serialisedbids", "count", "color",
     };
 
+    /// <summary>
+    /// Column the LINQ mapping writes as an alias of <c>itemuid</c> (<see cref="Coflnet.Sky.Auctions.CassandraAuction.Id"/> gets and sets
+    /// <c>ItemUid</c>), so rows written since it exists carry the same value twice. Known only as a <c>bigint</c>; it is selected when the table has
+    /// it, and a row whose <c>id</c> is set but differs from <c>itemuid</c> is <c>needs_merge</c> (column <c>id</c>, see <see cref="IdMismatch"/>).
+    /// </summary>
+    public const string IdColumn = "id";
+
     /// <summary>Regular columns whose <c>WRITETIME</c> goes into the partition hash (the largest value of a row is hashed).</summary>
     public static readonly string[] WriteTimeColumns = { "serialisedbids", "itembytes", "auctioneer", "nbtlookup", "highestbidamount" };
 
@@ -46,6 +53,8 @@ public sealed class ScyllaAuditSchema
     public IReadOnlyList<string> WriteTimeSelected { get; private init; } = Array.Empty<string>();
     /// <summary>Wanted write-time columns that can not be asked for (absent, not regular, or a non-frozen collection).</summary>
     public IReadOnlyList<string> WriteTimeSkipped { get; private init; } = Array.Empty<string>();
+    /// <summary>Whether the live table has the <see cref="IdColumn"/> (as a <c>bigint</c>) and the statements select it.</summary>
+    public bool IdSelected { get; private init; }
     /// <summary>The partition scan statement.</summary>
     public string PartitionCql { get; private init; }
     /// <summary>The by-uid statement of the sample read-back.</summary>
@@ -62,16 +71,34 @@ public sealed class ScyllaAuditSchema
     {
         var live = columns.ToDictionary(c => c.Name, StringComparer.Ordinal);
         var writeTimes = WriteTimeColumns.Where(name => live.TryGetValue(name, out var info) && CanAskWriteTime(info)).ToList();
-        var select = string.Join(", ", KnownColumns.Select(Quote).Concat(writeTimes.Select((name, i) => $"WRITETIME({name}) AS wt{i}")));
+        var idSelected = live.TryGetValue(IdColumn, out var id) && id.Kind == "regular" && id.Type == "bigint";
+        var selected = idSelected ? KnownColumns.Append(IdColumn) : KnownColumns;
+        var select = string.Join(", ", selected.Select(Quote).Concat(writeTimes.Select((name, i) => $"WRITETIME({name}) AS wt{i}")));
         return new ScyllaAuditSchema
         {
-            Unknown = live.Keys.Except(KnownColumns, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal).ToList(),
+            Unknown = live.Keys.Except(selected, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal).ToList(),
+            IdSelected = idSelected,
             Absent = KnownColumns.Except(live.Keys, StringComparer.Ordinal).ToList(),
             WriteTimeSelected = writeTimes,
             WriteTimeSkipped = WriteTimeColumns.Except(writeTimes).ToList(),
             PartitionCql = $"SELECT {select} FROM {Table} WHERE tag = ? AND timekey = ? BYPASS CACHE",
             UidCql = $"SELECT {select} FROM {Table} WHERE auctionuid = ?",
         };
+    }
+
+    /// <summary>True when the row's <see cref="IdColumn"/> is set and is not its <c>itemuid</c>: then R2 (which keeps <c>itemuid</c> only) does not hold it.</summary>
+    public static bool IdMismatch(long? id, long itemUid) => id != null && id.Value != itemUid;
+
+    /// <summary>The class of a row once its <see cref="IdColumn"/> is taken into account: a mismatch makes any compared class <c>needs_merge</c>.</summary>
+    public static (string Class, IReadOnlyList<string> Columns) WithIdCheck(string cls, IReadOnlyList<string> columns, long? id, long itemUid)
+    {
+        if (!IdMismatch(id, itemUid))
+            return (cls, columns);
+        if (cls == AuditClass.NeedsMerge)
+            return (cls, columns.Append(IdColumn).ToList());
+        if (cls == AuditClass.Equal || cls == AuditClass.R2BetterSuperset)
+            return (AuditClass.NeedsMerge, new[] { IdColumn });
+        return (cls, columns);
     }
 
     /// <summary>Quote a column name when it is a CQL keyword.</summary>

@@ -737,6 +737,55 @@ public class ScyllaArchiveAuditTests
     }
 
     [Test]
+    public void Schema_SelectsTheIdAliasOfItemUid_AndRefusesItInAnotherType()
+    {
+        var withId = ScyllaAuditSchema.Build(TestableAudit.DefaultSchema().Append(new ScyllaColumnInfo("id", "regular", "bigint")));
+        Assert.That(withId.IsUsable, Is.True);
+        Assert.That(withId.IdSelected, Is.True);
+        Assert.That(withId.PartitionCql, Does.Contain(", id,").Or.Contain(", id FROM"));
+
+        var without = ScyllaAuditSchema.Build(TestableAudit.DefaultSchema());
+        Assert.That(without.IsUsable, Is.True, "tables written before the alias existed have no id column");
+        Assert.That(without.IdSelected, Is.False);
+        Assert.That(without.PartitionCql, Does.Not.Contain(" id,").And.Not.Contain(" id FROM"));
+
+        var text = ScyllaAuditSchema.Build(TestableAudit.DefaultSchema().Append(new ScyllaColumnInfo("id", "regular", "text")));
+        Assert.That(text.IsUsable, Is.False);
+        Assert.That(text.Unknown, Is.EqualTo(new[] { "id" }));
+    }
+
+    [TestCase(null, 5L, "equal", "equal")]
+    [TestCase(5L, 5L, "equal", "equal")]
+    [TestCase(6L, 5L, "equal", "needs_merge")]
+    [TestCase(6L, 5L, "r2_better_superset", "needs_merge")]
+    [TestCase(6L, 5L, "missing", "missing")]
+    [TestCase(6L, 5L, "bogus_end", "bogus_end")]
+    public void AnIdThatIsNotTheItemUid_IsNeverCovered(long? id, long itemUid, string cls, string expected)
+    {
+        var (result, columns) = ScyllaAuditSchema.WithIdCheck(cls, new List<string>(), id, itemUid);
+        Assert.That(result, Is.EqualTo(expected));
+        if (expected == AuditClass.NeedsMerge)
+            Assert.That(columns, Is.EqualTo(new[] { "id" }));
+        var (merged, mergedColumns) = ScyllaAuditSchema.WithIdCheck(AuditClass.NeedsMerge, new List<string> { "tier" }, id, itemUid);
+        Assert.That(merged, Is.EqualTo(AuditClass.NeedsMerge));
+        Assert.That(mergedColumns, Is.EqualTo(id != null && id != itemUid ? new[] { "tier", "id" } : new[] { "tier" }));
+    }
+
+    [Test]
+    public async Task AnIdColumnDifferentFromTheItemUid_MakesAnEqualRowNeedsMerge()
+    {
+        var r = Maria(1, InSep(3));
+        ArchiveMaria(Hyperion, HyperionId, Sep, r);
+        var raw = Raw(r);
+        AddScylla(new ScyllaAuditRow(raw, 1_000) { Id = raw.ItemUid + 1 });
+
+        await audit.Run();
+        var result = Result(Sep);
+        Assert.That(Count(result, AuditClass.NeedsMerge), Is.EqualTo(1));
+        Assert.That(result.ColumnDiffs["id"], Is.EqualTo(1));
+    }
+
+    [Test]
     public async Task RowWithoutAnyWriteTime_IsAudited_AndHashedAsZero()
     {
         var r = Maria(1, InSep(3));

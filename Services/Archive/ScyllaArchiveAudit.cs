@@ -154,7 +154,11 @@ public class ScyllaAuditMonth
 }
 
 /// <summary>A raw <c>weekly_auctions_2</c> row with the <c>WRITETIME</c> of a regular column.</summary>
-public record ScyllaAuditRow(ScyllaAuction Row, long? WriteTime);
+public record ScyllaAuditRow(ScyllaAuction Row, long? WriteTime)
+{
+    /// <summary>The row's <see cref="ScyllaAuditSchema.IdColumn"/> when the table has it (kept apart: <c>ScyllaAuction.Id</c> would overwrite <c>ItemUid</c>).</summary>
+    public long? Id { get; init; }
+}
 
 /// <summary>
 /// Read-only audit of Scylla against the R2 archive (<c>ARCHIVE:AUDIT_ENABLED</c>, default off). For each month of
@@ -625,6 +629,7 @@ public class ScyllaArchiveAudit : BackgroundService
         tuples.Add((uid, end.Ticks, row.HighestBidAmount, item.WriteTime ?? 0, row.IsSold ? 1 : 0));
         CountNonNullColumns(outcome, row);
         var (cls, columns) = await ClassifyAsync(row, uid, end, located, cancellationToken).ConfigureAwait(false);
+        (cls, columns) = ScyllaAuditSchema.WithIdCheck(cls, columns, item.Id, row.ItemUid);
         Record(outcome, row, uid, end, cls, columns, options);
     }
 
@@ -800,6 +805,7 @@ public class ScyllaArchiveAudit : BackgroundService
             foreach (var version in versions)
             {
                 var (cls, differing) = ClassifyAgainst(version.Row, row, archived.Extras, fingerprint);
+                (cls, differing) = ScyllaAuditSchema.WithIdCheck(cls, differing, version.Id, version.Row.ItemUid);
                 if (cls == AuditClass.NeedsMerge)
                     columns.AddRange(differing);
             }
@@ -867,7 +873,7 @@ public class ScyllaArchiveAudit : BackgroundService
         var rows = await scylla.Session.ExecuteAsync(bound).ConfigureAwait(false);
         var result = new List<ScyllaAuditRow>();
         foreach (var row in rows) // auto paging is off: only this page
-            result.Add(MapRow(row, schema.WriteTimeSelected.Count));
+            result.Add(MapRow(row, schema.WriteTimeSelected.Count, schema.IdSelected));
         return (result, rows.PagingState);
     }
 
@@ -879,10 +885,10 @@ public class ScyllaArchiveAudit : BackgroundService
         var bound = uidStatement.Bind(uid);
         bound.SetConsistencyLevel(consistency);
         var rows = await scylla.Session.ExecuteAsync(bound).ConfigureAwait(false);
-        return rows.Select(row => MapRow(row, schema.WriteTimeSelected.Count)).ToList();
+        return rows.Select(row => MapRow(row, schema.WriteTimeSelected.Count, schema.IdSelected)).ToList();
     }
 
-    private static ScyllaAuditRow MapRow(global::Cassandra.Row row, int writeTimeColumns)
+    private static ScyllaAuditRow MapRow(global::Cassandra.Row row, int writeTimeColumns, bool idSelected)
     {
         T V<T>(string column) => row.IsNull(column) ? default : row.GetValue<T>(column);
         DateTime Date(string column) => row.IsNull(column) ? default : DateTime.SpecifyKind(row.GetValue<DateTimeOffset>(column).UtcDateTime, DateTimeKind.Utc);
@@ -921,7 +927,10 @@ public class ScyllaArchiveAudit : BackgroundService
             Count = V<int>("count"),
             Color = row.IsNull("color") ? null : row.GetValue<int>("color"),
         };
-        return new ScyllaAuditRow(scylla, MaxWriteTime(row, writeTimeColumns));
+        return new ScyllaAuditRow(scylla, MaxWriteTime(row, writeTimeColumns))
+        {
+            Id = idSelected && !row.IsNull(ScyllaAuditSchema.IdColumn) ? row.GetValue<long>(ScyllaAuditSchema.IdColumn) : null,
+        };
     }
 
     /// <summary>Largest <c>WRITETIME</c> of the selected columns (<c>wt0..</c>), null columns ignored, null when all are null.</summary>

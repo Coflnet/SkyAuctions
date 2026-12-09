@@ -509,6 +509,9 @@ Before old rows are deleted from MariaDB and Scylla every reader has to survive 
 - A Scylla partition is *covered* only if it is not `Unreadable` and every one of its rows is `equal` or `r2_better_superset`. One `needs_merge`, `missing`, `bogus_end` or unreadable row (or a row whose `serialisedbids` blob is corrupt: column `serialisedbids_unreadable`, class `needs_merge`) makes the whole partition not covered.
 - A partition that spans several months is covered only when every month it overlaps passes; a single failing month blocks it.
 - `bogus_end` rows (End before 2019-06, the random-timekey garbage) are never covered, even when R2 has a matching row.
+- The live table has an `id` column: the LINQ mapping writes `CassandraAuction.Id`, an alias that gets and sets `ItemUid`. The audit
+  selects it when it is a `bigint`; a row whose `id` is set and differs from `itemuid` is `needs_merge` (column `id`). Any other unknown
+  column still stops the audit.
 - A set `CompletedAt` does **not** mean the month is clean: check `ClassCounts["unreadable"]` (unreadable partitions are retried in the next pass) and the Redis marker (`done:{iso}` is clean, `unreadable:{n}:{iso}` is not, `progress:...` is still running).
 - The proof is against the tag index entry's `PartSha256` (the audit verifies the located block against it), **not** against `archived_months.sha256` of MariaDB. Known gap: the two are not cross-checked by the audit.
 
