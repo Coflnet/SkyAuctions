@@ -236,7 +236,7 @@ public class ExportService : BackgroundService
 
         request.DiscordWebhookUrl = string.IsNullOrWhiteSpace(request.DiscordWebhookUrl) ? null : request.DiscordWebhookUrl.Trim();
         if (request.DiscordWebhookUrl != null && !IsDiscordWebhook(request.DiscordWebhookUrl))
-            throw new CoflnetException("invalid_webhook", "The Discord webhook url has to start with https://discord.com/api/webhooks/");
+            throw new CoflnetException("invalid_webhook", "The Discord webhook url has to look like https://discord.com/api/webhooks/...");
 
         // columns are checked now, not when the job runs
         _ = new ExportCsvWriter(request.Columns);
@@ -394,7 +394,8 @@ public class ExportService : BackgroundService
         var host = uri.Host.ToLowerInvariant();
         if (host != "discord.com" && host != "discordapp.com" && host != "ptb.discord.com" && host != "canary.discord.com")
             return false;
-        return uri.AbsolutePath.StartsWith("/api/webhooks/", StringComparison.Ordinal);
+        // /api/webhooks/{id}/{token} or the versioned /api/v10/webhooks/...
+        return System.Text.RegularExpressions.Regex.IsMatch(uri.AbsolutePath, @"^/api/(v\d+/)?webhooks/[^/]+/[^/]+");
     }
 
     /// <summary>The message stored for a failed job: the message of our own errors, a generic text for anything unexpected.</summary>
