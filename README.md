@@ -98,8 +98,9 @@ Each file contains an array of `PlayerParticipationEntry`:
 auctions of a tag month by month, newest first, from 2019-01 on. A month the archive v2 has (`GetMonthsAsync`) is read from the archive
 (R2 blocks through `ArchivedAuctionReader`). Only a month of the sweep's range (`ARCHIVE:OLDEST_MONTH`..`NEWEST_MONTH`) that came from MariaDB
 alone and whose Scylla rows phase 2 has not merged yet (the sentinel row of `archived_months` has no `ScyllaAt`) also gets the Scylla
-rows the archive lacks, matched by uuid; every other archived month is read from R2 alone. Any other month (the
-live window) is read from Scylla. Opted-out players are masked on both paths (`ScyllaService.ReadRow`). A failing month fails the job
+rows the archive lacks, matched by uuid. Unarchived months are read from MariaDB in pages by item ID and end time. A sale has
+`HighestBidAmount > 0`, the same definition used by archive v2. Each source masks opted-out players before filtering and writing.
+A failing month fails the job
 instead of being left out. Rows are filtered with the item filters,
 the optional `Users` (seller or any bidder) and the `UniqueItems` flag (only the last matching sale of each item uid), and written as CSV into a
 multipart upload (`MultipartUploadStream`, `S3:ExportPartSizeBytes`, default 16 MiB, equal part sizes as R2 needs), so memory holds one part.
@@ -139,12 +140,16 @@ Content-Type: application/json
 - `GET /export/jobs/{email}` returns the jobs newest first. A `Done` job carries a `SignedUrl` signed on that read for the time left until
   `SignedUrlExpiresAt` = completion + 7 days (the SigV4 maximum); the link is never stored. After that it is null.
 - Files are deleted hourly once their key day is 9 days old (also the older `exports/{email}/{day}/` keys).
-- Jobs are stored for 30 days (Cassandra TTL). `POST /export/jobs/{email}/{jobId}/abort` stops a waiting or running job; a job
+- Jobs are stored in Redis under `auctions_export:v1:` and expire 30 days after the last save. Redis uses `ARCHIVE:REDIS_HOST` or
+  `SETTINGS_REDIS_HOST` independently of the archive sweep and audit flags. `POST /export/jobs/{email}/{jobId}/abort` stops a waiting or running job. A job
   running on another pod is stopped by that pod within 30 seconds (it polls the stored stop flag, and checks it once more before saving
   `Done`).
 - After a restart, a job that was running is run once more after `EXPORT:RecoveryDelaySeconds` (default 300, waits out the old pod of a
   rolling update); interrupted a second time it fails. Pending jobs are picked up every 5 minutes, so jobs requested on another pod are
-  not lost; a job is read again right before it starts and skipped if another pod has started it meanwhile.
+  not lost. Workers re-read the job before claiming it in Redis.
+- At startup, `EXPORT:IMPORT_CASSANDRA_JOBS` (default true) imports unexpired rows from `export_jobs_v2` if the table exists and
+  Redis has no `auctions_export:v1:imported_cassandra` marker. The import preserves existing Redis jobs and estimates expiry from
+  the Cassandra job's request time. A successful import sets the marker. Import failures are logged and can be retried on restart.
 
 ### Programmatic Player Auction Retrieval
 
@@ -497,7 +502,11 @@ Kafka, Redis, internal HTTP, SQL and archive TLS are outside this opt-in.
 ## R2 archive v2 fallbacks and the Scylla audit
 
 Before old rows are deleted from MariaDB and Scylla every reader has to survive on the R2 archive v2 (`auctions/v2/...`, located through `auction_locations`):
-- `GET`/`POST /api/auction/{uuid}`: Scylla, then `UuidLookupService` (MariaDB, Scylla, legacy S3 v1) and, as the last tier, the archive reader (same `SaveAuction` JSON).
+- `GET`/`POST /api/auction/{uuid}` use `UuidLookupService` to check MariaDB, then R2 archive v2, then Scylla with its legacy S3 v1
+  fallback. Each tier returns `SaveAuction` data with opted-out players masked. GET returns `X-Total-Count: 1` on a hit and 404 when
+  every tier returns no result. POST returns an array and preserves the versions available from the winning tier.
+- `sky_auctions_lookup_hits{tier}`, `sky_auctions_lookup_errors{tier}` and `sky_auctions_lookup_misses` track UUID lookup outcomes.
+  Each Scylla tier hit logs the auction UUID and end time at Information to identify history still using the fallback.
 - `GET /api/player/{uuid}/auctions`: when Scylla returns fewer than `amount` auctions, the archived sells that ended before `end` (via `auction_sellers`) are appended.
 - `GET /api/player/archive/{uuid}/history`: archived sells/bids of the years asked for are added to `ArchivedParticipations`.
 - Privacy export (`GET /api/privacy/player/{uuid}`): `ArchiveV2` lists the player's seller/bidder index entries (uid, end, tag, month, part). The erase of this service does not change the archive; `privacy erase` of SkyIndexer (`ArchivePlayerErasure`) does.

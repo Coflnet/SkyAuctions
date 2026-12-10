@@ -109,16 +109,22 @@ public class ExportRowSourceTests
     }
 
     [Test]
-    public async Task ArchivedMonthsComeFromTheArchiveAndTheRestFromScyllaNewestFirst()
+    public async Task ArchivedMonthsComeFromTheArchiveAndTheRestFromMariaDbNewestFirst()
     {
         var archive = new FakeArchive { Months = { [202609] = true, [202610] = true } };
         var live = new FakeLive();
-        var rows = await Read(new ExportRowSource(archive, live), Utc(2026, 9, 15), Utc(2026, 12, 9));
+        var scylla = new FakeLive();
+        var source = new ExportRowSource(archive, live, scylla);
+        var sources = new List<ExportRowSource.MonthSource>();
+        source.OnMonth = (_, store) => sources.Add(store);
+        var rows = await Read(source, Utc(2026, 9, 15), Utc(2026, 12, 9));
 
         Assert.That(rows, Is.EqualTo(new[] { "live-202612", "live-202611", "archive-202610", "archive-202609" }));
         // (start, end] like the old EndAfter/EndBefore filters: read as [start + 1 tick, end + 1 tick)
         Assert.That(archive.Reads[1], Is.EqualTo((202609, Utc(2026, 9, 15).AddTicks(1), Utc(2026, 10, 1))));
         Assert.That(live.Reads[0], Is.EqualTo((Utc(2026, 12, 1), Utc(2026, 12, 9).AddTicks(1))));
+        Assert.That(scylla.Reads, Is.Empty);
+        Assert.That(sources.Take(2), Is.EqualTo(Enumerable.Repeat(ExportRowSource.MonthSource.MariaDb, 2)));
     }
 
     [Test]
@@ -128,7 +134,7 @@ public class ExportRowSourceTests
         for (var m = 201901; m <= 202610; m = ArchiveMonths.Next(m))
             archive.Months[m] = true;
         var live = new FakeLive();
-        var rows = await Read(new ExportRowSource(archive, live), Utc(2010, 1, 1), Utc(2026, 11, 1));
+        var rows = await Read(new ExportRowSource(archive, live, new FakeLive()), Utc(2010, 1, 1), Utc(2026, 11, 1));
 
         Assert.That(live.Reads, Is.EqualTo(new[] { (Utc(2026, 11, 1), Utc(2026, 11, 1).AddTicks(1)) }), "the end is inclusive");
         Assert.That(rows.Count, Is.EqualTo(8 * 12 - 2 + 1));
@@ -140,33 +146,36 @@ public class ExportRowSourceTests
     [Test]
     public async Task ArchivedMonthsWithoutMergedScyllaRowsGetTheScyllaRowsTheArchiveLacks()
     {
-        var archive = new FakeArchive { Months = { [202403] = false, [202402] = true } };
-        var live = new FakeLive { AlsoArchivedRow = true };
-        var source = new ExportRowSource(archive, live);
+        var archive = new FakeArchive { Months = { [202402] = false, [202401] = true } };
+        var live = new FakeLive();
+        var scylla = new FakeLive { AlsoArchivedRow = true };
+        var source = new ExportRowSource(archive, live, scylla);
         var sources = new List<ExportRowSource.MonthSource>();
         source.OnMonth = (_, s) => sources.Add(s);
 
-        var rows = await Read(source, Utc(2024, 2, 10), Utc(2024, 3, 20));
+        var rows = await Read(source, Utc(2024, 1, 10), Utc(2024, 2, 20));
 
-        // 2024-03: the archive row, then only the Scylla row it does not have (the duplicate differs only in case and dashes)
-        Assert.That(rows, Is.EqualTo(new[] { "archive-202403", "live-202403", "archive-202402" }));
+        Assert.That(rows, Is.EqualTo(new[] { "archive-202402", "live-202402", "archive-202401" }));
         Assert.That(sources, Is.EqualTo(new[] { ExportRowSource.MonthSource.ArchiveAndScylla, ExportRowSource.MonthSource.Archive }));
-        Assert.That(live.Reads, Has.Count.EqualTo(1));
+        Assert.That(scylla.Reads, Has.Count.EqualTo(1));
+        Assert.That(live.Reads, Is.Empty);
     }
 
     [Test]
-    public async Task WithoutArchiveEveryMonthIsReadFromScylla()
+    public async Task WithoutArchiveEveryMonthIsReadFromMariaDb()
     {
         var live = new FakeLive();
-        var rows = await Read(new ExportRowSource(null, live), Utc(2026, 10, 20), Utc(2026, 11, 2));
+        var scylla = new FakeLive();
+        var rows = await Read(new ExportRowSource(null, live, scylla), Utc(2026, 10, 20), Utc(2026, 11, 2));
         Assert.That(rows, Is.EqualTo(new[] { "live-202611", "live-202610" }));
+        Assert.That(scylla.Reads, Is.Empty);
     }
 
     [Test]
     public void AFailingArchiveMonthFailsTheExport()
     {
         var archive = new FakeArchive { Months = { [202010] = true }, FailOn = new InvalidDataException("missing part") };
-        var source = new ExportRowSource(archive, new FakeLive());
+        var source = new ExportRowSource(archive, new FakeLive(), new FakeLive());
         Assert.ThrowsAsync<InvalidDataException>(() => Read(source, Utc(2020, 10, 1), Utc(2020, 11, 1)));
     }
 
@@ -174,7 +183,7 @@ public class ExportRowSourceTests
     public async Task EmptyAndReversedRangesReadNothing()
     {
         var live = new FakeLive();
-        var source = new ExportRowSource(null, live);
+        var source = new ExportRowSource(null, live, new FakeLive());
         Assert.That(await Read(source, Utc(2026, 1, 1), Utc(2026, 1, 1)), Is.Empty);
         Assert.That(await Read(source, Utc(2026, 2, 1), Utc(2026, 1, 1)), Is.Empty);
         Assert.That(await Read(source, Utc(2015, 1, 1), Utc(2018, 1, 1)), Is.Empty);
@@ -185,8 +194,62 @@ public class ExportRowSourceTests
     public void CancellationStopsBetweenMonths()
     {
         using var cts = new CancellationTokenSource();
-        var source = new ExportRowSource(null, new FakeLive()) { OnMonth = (_, _) => cts.Cancel() };
+        var source = new ExportRowSource(null, new FakeLive(), new FakeLive()) { OnMonth = (_, _) => cts.Cancel() };
         Assert.CatchAsync<OperationCanceledException>(() => Read(source, Utc(2026, 1, 1), Utc(2026, 6, 1), cts.Token));
+    }
+}
+
+public class MariaDbExportLiveTests
+{
+    [Test]
+    public void RunningAuctionsThatEndAfterNowAreNotRead()
+    {
+        var now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+        var bounds = MariaDbExportLive.ReadBounds(now.AddDays(-1), now.AddDays(5), now);
+        Assert.That(bounds.Value.Upper, Is.LessThan(now));
+        Assert.That(bounds.Value.Upper, Is.GreaterThan(now.AddMilliseconds(-1)));
+        Assert.That(MariaDbExportLive.ReadBounds(now.AddDays(1), now.AddDays(2), now), Is.Null);
+    }
+
+    [Test]
+    public void BoundsKeepMicrosecondsAndTheExclusiveEnd()
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var from = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks(1);
+        var to = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var (lower, upper) = MariaDbExportLive.ReadBounds(from, to, now).Value;
+        Assert.That(lower, Is.EqualTo(from.AddTicks(9)));
+        Assert.That(upper, Is.EqualTo(to.AddTicks(-10)));
+    }
+
+    [Test]
+    public void ExportRowFlattensItemBytesAndMasksIdentitiesWhileKeepingDetails()
+    {
+        var optedOut = PlayerOptOut.LegacyPlayerUuids[0];
+        const string otherPlayer = "b42824ec3ded47ea835a75fffad602cb";
+        var bytes = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") { new fNbt.Tags.NbtString("uid", "abcdef123456") })
+            .SaveToBuffer(fNbt.NbtCompression.None);
+        var row = new SaveAuction
+        {
+            AuctioneerId = optedOut,
+            ProfileId = optedOut,
+            Coop = new List<string> { optedOut, otherPlayer },
+            Bids = new List<SaveBids> { new() { Bidder = optedOut, Amount = 500 }, new() { Bidder = otherPlayer, Amount = 100 } },
+            Enchantments = new List<Enchantment> { new() { Level = 3 } },
+            NbtData = new NbtData { data = bytes },
+        };
+
+        var result = MariaDbExportLive.ToExportRow(row);
+
+        Assert.That(PlayerOptOut.IsAnonymousUuid(result.AuctioneerId), Is.True);
+        Assert.That(result.ProfileId, Is.Null);
+        Assert.That(PlayerOptOut.IsAnonymousUuid(result.Bids[0].Bidder), Is.True);
+        Assert.That(result.Bids.Select(b => b.Amount), Is.EqualTo(new[] { 500L, 100L }));
+        Assert.That(result.Bids[1].Bidder, Is.EqualTo(otherPlayer));
+        Assert.That(result.Coop, Is.EqualTo(new[] { otherPlayer }));
+        Assert.That(result.Enchantments.Single().Level, Is.EqualTo(3));
+        Assert.That(result.NbtData.data, Is.EqualTo(bytes));
+        Assert.That(ExportCsvWriter.ItemUid(result), Is.EqualTo("abcdef123456"));
     }
 }
 

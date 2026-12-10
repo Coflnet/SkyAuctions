@@ -16,6 +16,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.OpenApi;
 using Prometheus;
 using StackExchange.Redis;
@@ -128,7 +129,19 @@ public class Startup
         services.AddSingleton<FilterEngine>();
         services.AddSingleton<UuidLookupService>();
         services.AddTransient<RestoreService>();
-        services.AddSingleton<ExportService>();
+        services.AddKeyedSingleton<IConnectionMultiplexer>(Archive.ScyllaArchiveRedis.ServiceKey, (_, _) => Archive.ScyllaArchiveRedis.Connect(Configuration));
+        services.AddSingleton(p => new RedisExportJobStore(
+            () => p.GetRequiredKeyedService<IConnectionMultiplexer>(Archive.ScyllaArchiveRedis.ServiceKey).GetDatabase()));
+        services.AddSingleton<IExportJobStore>(p => p.GetRequiredService<RedisExportJobStore>());
+        services.AddSingleton<IExportLive, MariaDbExportLive>();
+        services.AddSingleton<ExportService>(p =>
+        {
+            var import = new CassandraExportJobImport(p, p.GetRequiredService<RedisExportJobStore>(), Configuration,
+                p.GetRequiredService<ILogger<CassandraExportJobImport>>());
+            return new ExportService(p.GetRequiredService<IExportJobStore>(), p.GetRequiredService<IExportLive>(),
+                p.GetRequiredService<QueryService>(), p.GetRequiredService<ILogger<ExportService>>(), Configuration,
+                p.GetService<S3StorageService>(), p.GetService<Coflnet.Sky.Core.Archive.ArchivedAuctionReader>(), import.ImportAsync);
+        });
         services.AddSingleton<ProfileClient>();
         services.AddHostedService(s => s.GetRequiredService<ExportService>());
         services.AddSingleton<Items.Client.Api.IItemsApi>(s => new Items.Client.Api.ItemsApi(Configuration["ITEMS_BASE_URL"]));
@@ -188,8 +201,6 @@ public class Startup
             services.AddSingleton<Archive.ArchiveReadService>();
             if (Configuration.GetValue<bool>("ARCHIVE:ENABLED") || Configuration.GetValue<bool>("ARCHIVE:AUDIT_ENABLED"))
             {
-                // own multiplexer: the service's REDIS_HOST (sky-auctions-redis) is retired
-                services.AddKeyedSingleton<IConnectionMultiplexer>(Archive.ScyllaArchiveRedis.ServiceKey, (_, _) => Archive.ScyllaArchiveRedis.Connect(Configuration));
                 services.AddSingleton<Archive.IScyllaArchiveMarkers>(p => new Archive.RedisScyllaArchiveMarkers(
                     () => p.GetRequiredKeyedService<IConnectionMultiplexer>(Archive.ScyllaArchiveRedis.ServiceKey)));
                 if (Configuration.GetValue<bool>("ARCHIVE:ENABLED"))

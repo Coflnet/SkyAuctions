@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Coflnet.Sky.Auctions.Services;
 
@@ -24,7 +25,7 @@ public interface IExportArchive
     IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, CancellationToken ct);
 }
 
-/// <summary>The live store (Scylla) for the months the archive does not have yet.</summary>
+/// <summary>A database source for sold export rows.</summary>
 public interface IExportLive
 {
     /// <summary>Sold auctions that ended in [<paramref name="from"/>, <paramref name="to"/>), newest first.</summary>
@@ -34,7 +35,7 @@ public interface IExportLive
 /// <summary>
 /// The sold auctions of an export, newest first, one month at a time. A month the archive v2 has completely is read from the archive only;
 /// an archived month whose Scylla-only rows are not merged yet is read from the archive and then from Scylla for the rows the archive
-/// lacks (by auction uuid); any other month from Scylla. A failing read fails the export instead of leaving a month out.
+/// lacks (by auction uuid); months without an archive are read from MariaDB. A failing read fails the export instead of leaving a month out.
 /// The range is (start, end] like the EndAfter/EndBefore filters of the old export.
 /// </summary>
 public class ExportRowSource
@@ -44,13 +45,16 @@ public class ExportRowSource
 
     private readonly IExportArchive archive;
     private readonly IExportLive live;
+    private readonly IExportLive scylla;
 
-    /// <param name="archive">Null when the archive is not configured: then every month is read from Scylla.</param>
-    /// <param name="live">The live store.</param>
-    public ExportRowSource(IExportArchive archive, IExportLive live)
+    /// <param name="archive">Null when the archive is not configured: then every month is read from MariaDB.</param>
+    /// <param name="live">The MariaDB source.</param>
+    /// <param name="scylla">The source for missing rows of partially archived months.</param>
+    public ExportRowSource(IExportArchive archive, IExportLive live, IExportLive scylla)
     {
         this.archive = archive;
         this.live = live ?? throw new ArgumentNullException(nameof(live));
+        this.scylla = scylla ?? throw new ArgumentNullException(nameof(scylla));
     }
 
     /// <summary>Called with the month (<c>yyyyMM</c>) and where it is read from, before its rows.</summary>
@@ -63,8 +67,8 @@ public class ExportRowSource
         Archive,
         /// <summary>The archive, then Scylla for rows the archive lacks.</summary>
         ArchiveAndScylla,
-        /// <summary>Scylla only, the month is not archived.</summary>
-        Scylla,
+        /// <summary>MariaDB only, the month is not archived.</summary>
+        MariaDb,
     }
 
     /// <summary>Sold auctions of <paramref name="tag"/> that ended after <paramref name="start"/> and at or before <paramref name="end"/>, newest month first.</summary>
@@ -94,10 +98,10 @@ public class ExportRowSource
             var (monthStart, monthEnd) = ArchiveMonths.MonthRange(month);
             var from = start > monthStart ? start : monthStart;
             var to = end < monthEnd ? end : monthEnd;
-            var source = !archived.TryGetValue(month, out var complete) ? MonthSource.Scylla
+            var source = !archived.TryGetValue(month, out var complete) ? MonthSource.MariaDb
                 : complete ? MonthSource.Archive : MonthSource.ArchiveAndScylla;
             OnMonth?.Invoke(month, source);
-            if (source == MonthSource.Scylla)
+            if (source == MonthSource.MariaDb)
             {
                 await foreach (var row in live.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
                     yield return row;
@@ -112,7 +116,7 @@ public class ExportRowSource
                     yield return row;
                 }
                 if (seen != null)
-                    await foreach (var row in live.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                    await foreach (var row in scylla.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
                         if (!seen.Contains(NormalizeUuid(row.Uuid)))
                             yield return row;
             }
@@ -196,11 +200,76 @@ public class ReaderExportArchive : IExportArchive
     /// <c>itemUid</c> column read (Scylla rows carry it as <c>nbtlookup</c>, MariaDB rows only as item bytes).
     /// </summary>
     public static SaveAuction ToFilterable(ArchivedAuction auction)
+        => ArchiveReadService.ToSaveAuction(auction);
+}
+
+/// <summary>Reads unarchived export rows from MariaDB in bounded pages.</summary>
+public class MariaDbExportLive : IExportLive
+{
+    private const int PageSize = 1000;
+    private readonly IServiceScopeFactory scopeFactory;
+
+    public MariaDbExportLive(IServiceScopeFactory scopeFactory)
     {
-        var row = auction.Row;
-        var nbt = auction.NbtStrings;
-        // always an own dictionary: the empty map of ArchivedAuction is shared by every row without nbt
-        row.FlatenedNBT = nbt.Count == 0 ? new Dictionary<string, string>() : nbt as Dictionary<string, string> ?? new Dictionary<string, string>(nbt);
+        this.scopeFactory = scopeFactory;
+    }
+
+    /// <inheritdoc/>
+    public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var bounds = ReadBounds(from, to, DateTime.UtcNow);
+        if (bounds == null)
+            yield break;
+        (from, var upper) = bounds.Value;
+
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<HypixelContext>();
+        var itemId = await db.Items.AsNoTracking().Where(i => i.Tag == tag).Select(i => (int?)i.Id).SingleOrDefaultAsync(ct);
+        if (itemId == null)
+            yield break;
+
+        var sold = db.Auctions.AsNoTracking()
+            .Where(a => a.ItemId == itemId.Value && a.End >= from && a.End <= upper && a.HighestBidAmount > 0);
+        var pageQuery = sold;
+        while (true)
+        {
+            var page = await pageQuery.OrderByDescending(a => a.End).ThenByDescending(a => a.Id).Take(PageSize)
+                .WithAuctionDetails().AsSplitQuery().ToListAsync(ct);
+            foreach (var row in page)
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return ToExportRow(row);
+            }
+            if (page.Count < PageSize)
+                yield break;
+            var lastEnd = page[^1].End;
+            var lastId = page[^1].Id;
+            // the End bound on its own keeps the (ItemId, End) index range tight for every page
+            pageQuery = sold.Where(a => a.End <= lastEnd && (a.End < lastEnd || a.Id < lastId));
+        }
+    }
+
+    /// <summary>
+    /// The inclusive MariaDB range of [<paramref name="from"/>, <paramref name="to"/>), null when it is empty. MariaDB also holds running
+    /// auctions that already have a bid, so nothing ending after <paramref name="now"/> is read: Scylla only ever got sold ones.
+    /// MariaDB stores microseconds, and the export moves its boundaries by a single tick to keep (start, end].
+    /// </summary>
+    internal static (DateTime From, DateTime Upper)? ReadBounds(DateTime from, DateTime to, DateTime now)
+    {
+        if (to > now)
+            to = now;
+        if (to <= from)
+            return null;
+        var upper = to.AddTicks(-1);
+        upper = upper.AddTicks(-upper.Ticks % 10);
+        from = from.AddTicks((10 - from.Ticks % 10) % 10);
+        return from > upper ? null : (from, upper);
+    }
+
+    internal static SaveAuction ToExportRow(SaveAuction row)
+    {
+        PlayerOptOut.Mask(row);
+        row.FlatenedNBT ??= new Dictionary<string, string>();
         return row;
     }
 }

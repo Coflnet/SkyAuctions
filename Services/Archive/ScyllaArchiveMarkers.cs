@@ -175,7 +175,7 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <summary>Connection options for the resolved host; never aborts on a failed first connect (operations fail and are retried instead).</summary>
         public static ConfigurationOptions Options(IConfiguration config)
         {
-            var host = ResolveHost(config) ?? throw new InvalidOperationException("Neither ARCHIVE:REDIS_HOST nor SETTINGS_REDIS_HOST is set; the Scylla archive sweep needs Redis for its markers");
+            var host = ResolveHost(config) ?? throw new InvalidOperationException("Neither ARCHIVE:REDIS_HOST nor SETTINGS_REDIS_HOST is set; Redis is required for archive markers and export jobs");
             var options = ConfigurationOptions.Parse(host);
             options.AbortOnConnectFail = false;
             return options;

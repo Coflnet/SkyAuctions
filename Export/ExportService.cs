@@ -7,9 +7,6 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Cassandra;
-using Cassandra.Data.Linq;
-using Cassandra.Mapping;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
@@ -22,9 +19,9 @@ namespace Coflnet.Sky.Auctions.Services;
 
 /// <summary>
 /// Runs archive exports one at a time: the sold auctions of a tag in a time range are read month by month (archive v2 where it has the
-/// month, Scylla otherwise), filtered, and streamed as CSV into the bucket under <see cref="ExportRetention.Prefix"/>.
+/// month, MariaDB otherwise), filtered, and streamed as CSV into the bucket under <see cref="ExportRetention.Prefix"/>.
 /// The file can be downloaded through a link signed on every read for <see cref="ExportRetention.Duration"/> after the export finished,
-/// and is deleted afterwards. Jobs live in Cassandra (<c>export_jobs_v2</c>); pending and interrupted jobs are picked up again after a restart.
+/// and is deleted afterwards. Jobs live in Redis; pending and interrupted jobs are picked up again after a restart.
 /// </summary>
 public class ExportService : BackgroundService
 {
@@ -41,11 +38,13 @@ public class ExportService : BackgroundService
 
     private const string CsvContentType = "text/csv; charset=utf-8";
 
-    private readonly Table<ExportRequest> exportJobs;
+    private readonly IExportJobStore jobStore;
+    private readonly Func<CancellationToken, Task> importJobs;
     private readonly QueryService queryService;
     private readonly S3StorageService s3;
     private readonly IExportArchive archive;
     private readonly IExportLive live;
+    private readonly IExportLive scylla;
     private readonly ILogger<ExportService> logger;
     private readonly ExportQueue pendingJobs = new();
     private readonly ConcurrentDictionary<Guid, ExportRequest> knownJobs = new();
@@ -53,42 +52,31 @@ public class ExportService : BackgroundService
     private readonly int partSize;
     private readonly TimeSpan recoveryDelay;
 
-    /// <summary>Job rows expire after this, long after their file was deleted.</summary>
-    private static readonly int JobTtlSeconds = (int)TimeSpan.FromDays(30).TotalSeconds;
-
     /// <summary>How often stored jobs are checked for pending ones this instance does not know (e.g. queued on the previous pod).</summary>
     private static readonly TimeSpan RescanInterval = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan StopPollInterval = TimeSpan.FromSeconds(30);
 
     public ExportService(
-        ISession session,
+        IExportJobStore jobStore,
+        IExportLive live,
         QueryService queryService,
         ILogger<ExportService> logger,
         IConfiguration config,
         S3StorageService s3 = null,
-        ArchivedAuctionReader archiveReader = null)
+        ArchivedAuctionReader archiveReader = null,
+        Func<CancellationToken, Task> importJobs = null)
     {
-        var mapping = new MappingConfiguration().Define(
-            new Map<ExportRequest>()
-                .TableName("export_jobs_v2")
-                .PartitionKey(e => e.ByEmail)
-                .ClusteringKey(
-                    new Tuple<string, SortOrder>("requestedat", SortOrder.Descending),
-                    new Tuple<string, SortOrder>("jobid", SortOrder.Ascending))
-                .Column(e => e.Flags, cm => cm.WithDbType<int>())
-                .Column(e => e.Status, cm => cm.WithDbType<int>())
-        );
-
-        exportJobs = new Table<ExportRequest>(session, mapping);
-        exportJobs.CreateIfNotExists();
+        this.jobStore = jobStore;
+        this.importJobs = importJobs;
         this.queryService = queryService;
         this.s3 = s3;
         this.logger = logger;
 
         archive = archiveReader != null && archiveReader.IsEnabled ? new ReaderExportArchive(archiveReader, ScyllaArchiveOptions.From(config)) : null;
         if (archive == null)
-            logger.LogWarning("Archive v2 reader is not available: exports read every month from Scylla");
-        live = new ScyllaExportLive(queryService);
+            logger.LogWarning("Archive v2 reader is not available: exports read every month from MariaDB");
+        this.live = live;
+        scylla = new ScyllaExportLive(queryService);
 
         var configuredPart = config.GetValue<int?>("S3:ExportPartSizeBytes") ?? 16 * 1024 * 1024;
         partSize = Math.Max(MultipartUploadStream.MinPartSize, configuredPart);
@@ -99,6 +87,8 @@ public class ExportService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Export service started");
+        if (importJobs != null)
+            await importJobs(stoppingToken);
         _ = Task.Run(() => RecoverLoop(stoppingToken), stoppingToken);
         _ = Task.Run(() => DeleteExpiredLoop(stoppingToken), stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
@@ -146,8 +136,11 @@ public class ExportService : BackgroundService
                     await Finish(request, ExportStatus.Aborted, null);
                 return;
             }
-            request.Status = ExportStatus.InProgress;
-            await Save(request);
+            var claimed = request.ForStorage();
+            claimed.Status = ExportStatus.InProgress;
+            if (!await jobStore.TrySave(claimed, ExportStatus.Pending, expectedAbort: false))
+                return;
+            request.Status = claimed.Status;
             using var stopWatching = new CancellationTokenSource();
             _ = WatchForStop(request, cancel, stopWatching.Token);
             try
@@ -172,7 +165,12 @@ public class ExportService : BackgroundService
         catch (Exception e)
         {
             logger.LogError(e, "Failed export job {JobId}", request.JobId);
-            await Finish(request, ExportStatus.Failed, UserFacingError(e).Truncate(1024));
+            if (!await Finish(request, ExportStatus.Failed, UserFacingError(e).Truncate(1024)))
+            {
+                if (await StopStored(request))
+                    await Finish(request, ExportStatus.Aborted, null);
+                return;
+            }
             try
             {
                 await SendExportFailureToDiscord(request);
@@ -185,17 +183,22 @@ public class ExportService : BackgroundService
         finally
         {
             running.TryRemove(request.JobId, out _);
-            if (request.Status != ExportStatus.Pending && request.Status != ExportStatus.InProgress)
-                knownJobs.TryRemove(request.JobId, out _);
+            knownJobs.TryRemove(request.JobId, out _);
         }
     }
 
-    private Task Finish(ExportRequest request, ExportStatus status, string error)
+    private async Task<bool> Finish(ExportRequest request, ExportStatus status, string error)
     {
-        request.Status = status;
-        request.Error = error;
-        request.CompletedAt = DateTime.UtcNow;
-        return Save(request);
+        var finished = request.ForStorage();
+        finished.Status = status;
+        finished.Error = error;
+        finished.CompletedAt = DateTime.UtcNow;
+        if (!await jobStore.TrySave(finished, request.Status, status == ExportStatus.Aborted ? null : false))
+            return false;
+        request.Status = finished.Status;
+        request.Error = finished.Error;
+        request.CompletedAt = finished.CompletedAt;
+        return true;
     }
 
     /// <summary>A stop sent to another pod is only stored: the pod running the job looks for it every <see cref="StopPollInterval"/>.</summary>
@@ -256,7 +259,7 @@ public class ExportService : BackgroundService
         var key = ExportRetention.Key(request.JobId, DateTime.UtcNow);
         var fileName = ExportRetention.FileName(request.ItemTag, request.Start, request.End);
         var months = new MonthTally();
-        var source = new ExportRowSource(archive, live)
+        var source = new ExportRowSource(archive, live, scylla)
         {
             OnMonth = (_, from) =>
             {
@@ -284,21 +287,25 @@ public class ExportService : BackgroundService
         if (await StopStored(request))
             throw new OperationCanceledException("Export stopped by the user");
 
-        request.S3Key = key;
-        request.SignedUrl = null;
-        request.SignedUrlExpiresAt = null;
-        request.Status = ExportStatus.Done;
-        request.RowCount = rowCount;
-        request.Error = null;
-        request.CompletedAt = DateTime.UtcNow;
-        await Save(request);
+        var done = request.ForStorage();
+        done.S3Key = key;
+        done.Status = ExportStatus.Done;
+        done.RowCount = rowCount;
+        done.Error = null;
+        done.CompletedAt = DateTime.UtcNow;
+        if (!await jobStore.TrySave(done, ExportStatus.InProgress, expectedAbort: false))
+        {
+            if (await StopStored(request))
+                throw new OperationCanceledException("Export stopped by the user");
+            return;
+        }
 
-        logger.LogInformation("Completed export job {JobId}: {Rows} rows, {Bytes} bytes, months: {ArchiveMonths} from the archive, {MergedMonths} archive plus Scylla, {LiveMonths} from Scylla",
+        logger.LogInformation("Completed export job {JobId}: {Rows} rows, {Bytes} bytes, months: {ArchiveMonths} from the archive, {MergedMonths} archive plus Scylla, {LiveMonths} from MariaDB",
             request.JobId, rowCount, bytes, months.FromArchive, months.Merged, months.FromLive);
 
         try
         {
-            await SendExportSuccessToDiscord(WithDownloadLink(request, DateTime.UtcNow, Sign));
+            await SendExportSuccessToDiscord(WithDownloadLink(done, DateTime.UtcNow, Sign));
         }
         catch (Exception ex)
         {
@@ -362,7 +369,8 @@ public class ExportService : BackgroundService
         request.CompletedAt = null;
         request.Error = null;
 
-        await Save(request);
+        if (!await jobStore.TrySave(request, null))
+            throw new InvalidOperationException("The generated export job ID already exists");
         knownJobs[request.JobId] = request;
         pendingJobs.Add(request.JobId, request.ByEmail, request.RequestedAt);
 
@@ -381,16 +389,15 @@ public class ExportService : BackgroundService
     /// <summary>Every job of the user, newest first; finished ones carry a freshly signed download link until they expire.</summary>
     public async Task<IEnumerable<ExportRequest>> GetJobs(string email)
     {
-        var normalized = NormalizeEmail(email);
-        var jobs = await exportJobs.Where(r => r.ByEmail == normalized).ExecuteAsync();
+        var jobs = await jobStore.GetJobs(NormalizeEmail(email));
         var now = DateTime.UtcNow;
-        return jobs.OrderByDescending(j => j.RequestedAt).Select(j => WithDownloadLink(j, now, Sign)).ToList();
+        return jobs.Select(j => WithDownloadLink(j, now, Sign)).ToList();
     }
 
     public async Task<IEnumerable<ExportRequest>> GetScheduled(string email)
     {
-        var jobs = await GetJobs(email);
-        return jobs.Where(j => j.Status == ExportStatus.Pending || j.Status == ExportStatus.InProgress);
+        var jobs = await jobStore.GetJobs(NormalizeEmail(email));
+        return jobs.Where(j => IsActive(j.Status));
     }
 
     public async Task<IEnumerable<ExportRequest>> GetExports(string email)
@@ -404,41 +411,43 @@ public class ExportService : BackgroundService
 
     public async Task AbortScheduled(string email, Guid jobId)
     {
-        var job = await GetJob(email, jobId);
-        if (job == null)
-            throw new CoflnetException("not_found", "Export job not found");
-
-        if (job.Status != ExportStatus.Pending && job.Status != ExportStatus.InProgress)
-            throw new CoflnetException("not_abortable", "Only waiting or running exports can be aborted");
-
-        // the flag first, then the token: Run registers its token before it checks the flag, so one of the two sees the other
-        job.AbortRequested = true;
-        if (knownJobs.TryGetValue(jobId, out var local))
-            local.AbortRequested = true;
-        pendingJobs.Remove(jobId);
-        if (running.TryGetValue(jobId, out var cancel))
+        while (true)
         {
-            // stored now, so a restart before Run() saves Aborted does not run the job again
-            await Save(local ?? job);
-            cancel.Cancel();
+            var job = await GetJob(email, jobId);
+            if (job == null)
+                throw new CoflnetException("not_found", "Export job not found");
+            var status = job.Status;
+            if (!IsActive(status))
+                throw new CoflnetException("not_abortable", "Only waiting or running exports can be aborted");
+
+            job.AbortRequested = true;
+            if (status == ExportStatus.Pending)
+            {
+                job.Status = ExportStatus.Aborted;
+                job.CompletedAt = DateTime.UtcNow;
+            }
+            // If a worker just claimed the job, retry and leave the abort flag for that worker.
+            if (!await jobStore.TrySave(job, status))
+                continue;
+
+            pendingJobs.Remove(jobId);
+            if (status == ExportStatus.Pending)
+                knownJobs.TryRemove(jobId, out _);
+            else if (knownJobs.TryGetValue(jobId, out var local))
+                local.AbortRequested = true;
+            if (running.TryGetValue(jobId, out var cancel))
+            {
+                try
+                {
+                    cancel.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The worker already exited. The persisted flag still covers recovery.
+                }
+            }
             return;
         }
-        if (job.Status == ExportStatus.InProgress)
-        {
-            // running on another pod: it sees the stored flag within StopPollInterval; if that pod is gone, the next rescan closes the job
-            await Save(job);
-            return;
-        }
-
-        job.Status = ExportStatus.Aborted;
-        job.CompletedAt = DateTime.UtcNow;
-        if (local != null)
-        {
-            local.Status = job.Status;
-            local.CompletedAt = job.CompletedAt;
-            knownJobs.TryRemove(jobId, out _);
-        }
-        await Save(job);
     }
 
     public async Task DeleteExport(string email, Guid jobId)
@@ -456,13 +465,13 @@ public class ExportService : BackgroundService
         if (!string.IsNullOrWhiteSpace(job.S3Key))
             await s3.DeleteBlob(job.S3Key);
 
+        var status = job.Status;
         job.SignedUrl = null;
         job.SignedUrlExpiresAt = null;
         job.Status = ExportStatus.Deleted;
         job.CompletedAt ??= DateTime.UtcNow;
 
-        await Save(job);
-        knownJobs[job.JobId] = job;
+        await jobStore.TrySave(job, status);
     }
 
     /// <summary>
@@ -555,12 +564,9 @@ public class ExportService : BackgroundService
         }
     }
 
-    private async Task Recover(bool takeOverRunning)
+    internal async Task Recover(bool takeOverRunning)
     {
-        var jobs = (await exportJobs.ExecuteAsync())
-            .Where(j => j.Status == ExportStatus.Pending || j.Status == ExportStatus.InProgress)
-            .OrderBy(j => j.RequestedAt)
-            .ToList();
+        var jobs = (await jobStore.GetActiveJobs()).OrderBy(j => j.RequestedAt);
         var queued = 0;
         foreach (var job in jobs)
         {
@@ -582,7 +588,8 @@ public class ExportService : BackgroundService
                 }
                 job.Status = ExportStatus.Pending;
                 job.Error = InterruptedMarker;
-                await Save(job);
+                if (!await jobStore.TrySave(job, ExportStatus.InProgress, expectedAbort: false))
+                    continue;
             }
             knownJobs[job.JobId] = job;
             pendingJobs.Add(job.JobId, job.ByEmail, job.RequestedAt);
@@ -624,16 +631,10 @@ public class ExportService : BackgroundService
         }
     }
 
-    private async Task<ExportRequest> GetJob(string email, Guid jobId)
-    {
-        var jobs = await exportJobs.Where(r => r.ByEmail == NormalizeEmail(email)).ExecuteAsync();
-        return jobs.FirstOrDefault(j => j.JobId == jobId);
-    }
+    private Task<ExportRequest> GetJob(string email, Guid jobId) => jobStore.GetJob(NormalizeEmail(email), jobId);
 
-    /// <summary>Stores the job; download links are signed on read and never stored. Rows expire after 30 days.</summary>
-    private Task Save(ExportRequest request) => exportJobs.Insert(request.ForStorage()).SetTTL(JobTtlSeconds).ExecuteAsync();
-
-    private static string NormalizeEmail(string email) => (email ?? string.Empty).Trim().ToLowerInvariant();
+    internal static string NormalizeEmail(string email) => (email ?? string.Empty).Trim().ToLowerInvariant();
+    internal static bool IsActive(ExportStatus status) => status is ExportStatus.Pending or ExportStatus.InProgress;
 
     private async Task SendDiscordWebhook(string webhookUrl, string content, string context)
     {
