@@ -72,11 +72,7 @@ public class MariaDbToS3BackfillService : BackgroundService
                 .Where(a => a.Id > lastId)
                 .OrderBy(a => a.Id)
                 .Take(BatchSize)
-                .Include(a => a.Bids)
-                .Include(a => a.Enchantments)
-                .Include(a => a.NbtData)
-                .Include(a => a.NBTLookup)
-                .Include(a => a.CoopMembers)
+                .WithAuctionDetails()
                 .AsNoTracking()
                 .ToListAsync(stoppingToken);
 

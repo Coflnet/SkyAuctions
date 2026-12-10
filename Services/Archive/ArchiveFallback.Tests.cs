@@ -3,10 +3,13 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Coflnet.Sky.Auctions.Controllers;
 using Coflnet.Sky.Auctions.Models;
 using Coflnet.Sky.Auctions.Services;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Core.Archive;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 
@@ -66,10 +69,10 @@ public class ArchiveFallbackTests
     };
 
     /// <summary>Archives the rows as part 0 of Hyperion 2020-09 with locations, and the player as their seller (and bidder for <paramref name="bidOn"/>).</summary>
-    private List<SaveAuction> Archive(int[] days, int[] bidOn = null)
+    private List<SaveAuction> Archive(int[] days, int[] bidOn = null, ScyllaAuctionExtras extras = null)
     {
         var rows = days.Select((d, i) => Row(i + 1, d)).ToList();
-        var block = ArchivedAuctionBlock.FromAuctions(Tag, Sep, 0, ArchivedAuctionBlock.SourceMariaDb, rows);
+        var block = ArchivedAuctionBlock.FromAuctions(Tag, Sep, 0, ArchivedAuctionBlock.SourceMariaDb, rows.Select(row => (row, extras)));
         store.WriteBlockAsync(block).Wait();
         store.WriteIndexAsync(new ArchivedTagIndex { Tag = Tag }.Upsert(new ArchivedMonthEntry
         {
@@ -88,29 +91,51 @@ public class ArchiveFallbackTests
 
     private class TieredLookup : UuidLookupService
     {
-        public SaveAuction FromMaria, FromScylla;
+        public SaveAuction FromMaria;
+        public SaveAuction[] FromScylla = Array.Empty<SaveAuction>();
+        public Exception MariaError;
+        public Action OnScylla;
         public readonly List<string> Calls = new();
 
-        public TieredLookup(ArchiveReadService archive) : base(null, null, NullLogger<UuidLookupService>.Instance, archive) { }
+        public TieredLookup(ArchiveReadService archive)
+            : base(null, new ScyllaService(null, NullLogger<ScyllaService>.Instance, null), NullLogger<UuidLookupService>.Instance, archive) { }
 
-        protected override Task<SaveAuction> FindInMariaDb(Guid uuid) { Calls.Add("maria"); return Task.FromResult(FromMaria); }
-        protected override Task<SaveAuction> FindInScylla(Guid uuid) { Calls.Add("scylla"); return Task.FromResult(FromScylla); }
+        protected override Task<SaveAuction> FindInMariaDb(Guid uuid)
+        {
+            Calls.Add("maria");
+            return MariaError == null ? Task.FromResult(FromMaria) : Task.FromException<SaveAuction>(MariaError);
+        }
+
+        protected override Task<SaveAuction[]> FindInScylla(Guid uuid)
+        {
+            Calls.Add("scylla");
+            OnScylla?.Invoke();
+            return Task.FromResult(FromScylla);
+        }
     }
 
     // ---------------------------------------------------------------- 1a uuid lookup
 
     [Test]
-    public async Task Uuid_AllLiveTiersMiss_ArchivedAuctionIsReturnedWithBids()
+    public async Task Uuid_ArchiveHitReturnsBidsAndFlattenedNbtWithoutCallingScylla()
     {
-        var rows = Archive(new[] { 3, 5 });
-        var lookupService = new TieredLookup(service);
+        var rows = Archive(new[] { 3, 5 }, extras: new ScyllaAuctionExtras
+        {
+            NbtLookupStrings = new Dictionary<string, string> { ["uid"] = "face" }
+        });
+        var lookupService = new TieredLookup(service) { FromScylla = new[] { Row(2, 5) } };
+        var hits = UuidLookupService.Hits.WithLabels("archive");
+        var before = hits.Value;
 
         var found = await lookupService.ResolveAuction(Guid.Parse(rows[1].Uuid));
 
-        Assert.That(lookupService.Calls, Is.EqualTo(new[] { "maria", "scylla" }));
+        Assert.That(lookupService.Calls, Is.EqualTo(new[] { "maria" }));
+        Assert.That(hits.Value, Is.EqualTo(before + 1));
         Assert.That(found, Is.Not.Null);
         Assert.That((found.Uuid, found.UId, found.Tag, found.End, found.HighestBidAmount), Is.EqualTo((rows[1].Uuid, rows[1].UId, Tag, rows[1].End, 500L)));
         Assert.That(found.Bids.Single().Amount, Is.EqualTo(500));
+        Assert.That(found.FlatenedNBT["uid"], Is.EqualTo("face"));
+        Assert.That(found.NbtData.data, Is.EqualTo(rows[1].NbtData.data));
     }
 
     [Test]
@@ -118,8 +143,11 @@ public class ArchiveFallbackTests
     {
         Archive(new[] { 3 });
         var lookupService = new TieredLookup(service);
+        var before = UuidLookupService.Misses.Value;
 
         Assert.That(await lookupService.ResolveAuction(Guid.Parse(Uuid(999))), Is.Null);
+        Assert.That(lookupService.Calls, Is.EqualTo(new[] { "maria", "scylla" }));
+        Assert.That(UuidLookupService.Misses.Value, Is.EqualTo(before + 1));
     }
 
     [Test]
@@ -130,11 +158,12 @@ public class ArchiveFallbackTests
         lookup.Calls.Clear();
         var live = Row(1, 3);
         var viaMaria = new TieredLookup(service) { FromMaria = live };
-        var viaScylla = new TieredLookup(service) { FromScylla = live };
+        var hits = UuidLookupService.Hits.WithLabels("mariadb");
+        var before = hits.Value;
 
         Assert.That(await viaMaria.ResolveAuction(Guid.Parse(rows[0].Uuid)), Is.SameAs(live));
-        Assert.That(await viaScylla.ResolveAuction(Guid.Parse(rows[0].Uuid)), Is.SameAs(live));
 
+        Assert.That(hits.Value, Is.EqualTo(before + 1));
         Assert.That(viaMaria.Calls, Is.EqualTo(new[] { "maria" }));
         Assert.That(store.Events, Is.Empty, "R2 not read");
         Assert.That(lookup.Calls, Is.Empty, "MariaDB archive index not read");
@@ -148,13 +177,84 @@ public class ArchiveFallbackTests
     }
 
     [Test]
-    public async Task Uuid_ArchiveFailure_IsLoggedAndTheAuctionIsNotFound()
+    public async Task Uuid_ScyllaIsReadAfterMariaDbAndArchiveMiss()
+    {
+        Archive(new[] { 3 });
+        var scyllaAuction = Row(9, 5);
+        lookup.Calls.Clear();
+        var archiveLookedUpBeforeScylla = false;
+        var lookupService = new TieredLookup(service)
+        {
+            FromScylla = new[] { scyllaAuction },
+            OnScylla = () => archiveLookedUpBeforeScylla = lookup.Calls.Contains($"location:{scyllaAuction.UId}")
+        };
+        var hits = UuidLookupService.Hits.WithLabels("scylla");
+        var before = hits.Value;
+
+        Assert.That(await lookupService.ResolveAuction(Guid.Parse(scyllaAuction.Uuid)), Is.SameAs(scyllaAuction));
+        Assert.That(lookupService.Calls, Is.EqualTo(new[] { "maria", "scylla" }));
+        Assert.That(archiveLookedUpBeforeScylla, Is.True);
+        Assert.That(hits.Value, Is.EqualTo(before + 1));
+    }
+
+    [Test]
+    public async Task Uuid_TierFailuresAreCountedAndScyllaIsStillTried()
     {
         var rows = Archive(new[] { 3 });
-        store.Objects.Remove(AuctionBlobKeys.Block(Tag, Sep, 0)); // located but the part is gone
-        var lookupService = new TieredLookup(service);
+        store.Objects[AuctionBlobKeys.Block(Tag, Sep, 0)] = new byte[] { 0xff };
+        var lookupService = new TieredLookup(service) { MariaError = new InvalidOperationException(), FromScylla = rows.ToArray() };
+        var maria = UuidLookupService.Errors.WithLabels("mariadb");
+        var archive = UuidLookupService.Errors.WithLabels("archive");
+        var before = (maria.Value, archive.Value);
 
-        Assert.That(await lookupService.ResolveAuction(Guid.Parse(rows[0].Uuid)), Is.Null);
+        Assert.That(await lookupService.ResolveAuction(Guid.Parse(rows[0].Uuid)), Is.SameAs(rows[0]));
+        Assert.That((maria.Value, archive.Value), Is.EqualTo((before.Item1 + 1, before.Item2 + 1)));
+    }
+
+    [Test]
+    public async Task Uuid_MariaDbMasksOptedOutParticipants()
+    {
+        var row = Row(1, 3);
+        var optedOut = PlayerOptOut.LegacyPlayerUuids[0];
+        row.AuctioneerId = optedOut;
+        row.Coop = new List<string> { optedOut };
+        row.Bids[0].Bidder = optedOut;
+        var lookupService = new TieredLookup(service) { FromMaria = row };
+
+        var found = await lookupService.ResolveAuction(Guid.Parse(row.Uuid));
+        Assert.That(PlayerOptOut.IsAnonymousUuid(found.AuctioneerId), Is.True);
+        Assert.That(PlayerOptOut.IsAnonymousUuid(found.Bids[0].Bidder), Is.True);
+        Assert.That(found.Coop, Is.Empty);
+    }
+
+    [Test]
+    public async Task AuctionController_UsesTieredLookupAndKeepsResponseContracts()
+    {
+        var archived = Archive(new[] { 3 }).Single();
+        var scylla = new[] { Row(2, 4), Row(2, 5) };
+        var lookupService = new TieredLookup(service) { FromScylla = scylla };
+        var controller = new AuctionController(null, null, lookupService)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+
+        Assert.That((await controller.GetAuction(archived.Uuid)).Uuid, Is.EqualTo(archived.Uuid));
+        Assert.That(controller.Response.Headers["X-Total-Count"].ToString(), Is.EqualTo("1"));
+        Assert.That((await controller.GetAuctions(archived.Uuid)).Single().Uuid, Is.EqualTo(archived.Uuid));
+        Assert.That(lookupService.Calls, Is.EqualTo(new[] { "maria", "maria" }));
+        Assert.That(await controller.GetAuctions(scylla[0].Uuid), Is.EqualTo(scylla));
+
+        scylla[1].Bids[0].Amount = 800;
+        controller.ControllerContext.HttpContext = new DefaultHttpContext();
+        var combined = await controller.GetAuction(scylla[0].Uuid);
+        Assert.That(combined.Bids.Select(b => b.Amount), Is.EqualTo(new[] { 500L, 800L }));
+        Assert.That(controller.Response.Headers["X-Total-Count"].ToString(), Is.EqualTo("1"));
+
+        lookupService.FromScylla = Array.Empty<SaveAuction>();
+        controller.ControllerContext.HttpContext = new DefaultHttpContext();
+        Assert.That(await controller.GetAuction(Uuid(999)), Is.Null);
+        Assert.That(controller.Response.StatusCode, Is.EqualTo(404));
+        Assert.That(await controller.GetAuctions(Uuid(999)), Is.Empty);
     }
 
     // ---------------------------------------------------------------- 1b player auctions

@@ -261,7 +261,20 @@ namespace Coflnet.Sky.Auctions.Archive
 
         /// <summary>One archived auction as a <see cref="SaveAuction"/> (bids included), null when it is not archived.</summary>
         public async Task<SaveAuction> FindAuctionAsync(Guid uuid, CancellationToken cancellationToken = default)
-            => (await Reader.FindByUuidAsync(uuid.ToString("N"), cancellationToken).ConfigureAwait(false))?.Row;
+        {
+            var auction = await Reader.FindByUuidAsync(uuid.ToString("N"), cancellationToken).ConfigureAwait(false);
+            return auction == null ? null : ToSaveAuction(auction);
+        }
+
+        internal static SaveAuction ToSaveAuction(ArchivedAuction auction)
+        {
+            var row = auction.Row;
+            // The archive stores Scylla's flattened NBT separately from the SaveAuction row.
+            var nbt = auction.NbtStrings;
+            row.FlatenedNBT = nbt.Count == 0 ? new Dictionary<string, string>()
+                : nbt as Dictionary<string, string> ?? new Dictionary<string, string>(nbt);
+            return row;
+        }
 
         /// <summary>One archived auction with its bids, null when it is not archived.</summary>
         public async Task<ArchivedAuctionDto> GetAuctionAsync(string uuid, bool includeItemBytes, CancellationToken cancellationToken = default)

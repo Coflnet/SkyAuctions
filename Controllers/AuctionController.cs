@@ -44,18 +44,7 @@ public class AuctionController : ControllerBase
     /// <returns></returns>
     [HttpPost]
     [Route("{uuid}")]
-    public async Task<SaveAuction[]> GetAuctions(string uuid)
-    {
-        var guid = Guid.Parse(uuid);
-        var auctions = await scyllaService.GetAuction(guid);
-        if (auctions.Length > 0)
-        {
-            return auctions;
-        }
-
-        var resolved = await uuidLookup.ResolveAuction(guid);
-        return resolved == null ? Array.Empty<SaveAuction>() : new[] { resolved };
-    }
+    public Task<SaveAuction[]> GetAuctions(string uuid) => uuidLookup.ResolveVersions(Guid.Parse(uuid));
     /// <summary>
     /// Gets legacy saveauction by uuid
     /// </summary>
@@ -65,17 +54,7 @@ public class AuctionController : ControllerBase
     [Route("{uuid}")]
     public async Task<SaveAuction> GetAuction(string uuid)
     {
-        var guid = Guid.Parse(uuid);
-        // Try Scylla first (fast path)
-        var auctions = await scyllaService.GetAuction(guid);
-        if (auctions.Length > 0)
-        {
-            Response.Headers["X-Total-Count"] = auctions.Length.ToString();
-            return scyllaService.CombineVersions(auctions);
-        }
-
-        // Fall back to tiered resolution (MariaDB → S3)
-        var result = await uuidLookup.ResolveAuction(guid);
+        var result = await uuidLookup.ResolveAuction(Guid.Parse(uuid));
         if (result != null)
         {
             Response.Headers["X-Total-Count"] = "1";

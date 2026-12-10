@@ -6,14 +6,19 @@ using Coflnet.Sky.Core;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Prometheus;
 
 namespace Coflnet.Sky.Auctions.Services;
 
 /// <summary>
-/// Tiered UUID resolution: MariaDB → ScyllaDB (and its legacy S3 v1 fallback) → R2 archive v2 (last tier, once the live rows are deleted)
+/// Tiered UUID resolution: MariaDB → R2 archive v2 → ScyllaDB and its legacy S3 v1 fallback.
 /// </summary>
 public class UuidLookupService
 {
+    internal static readonly Counter Hits = Metrics.CreateCounter("sky_auctions_lookup_hits", "Successful auction UUID lookups by tier", "tier");
+    internal static readonly Counter Misses = Metrics.CreateCounter("sky_auctions_lookup_misses", "Auction UUID lookups with no result from any tier");
+    internal static readonly Counter Errors = Metrics.CreateCounter("sky_auctions_lookup_errors", "Auction UUID lookup failures by tier", "tier");
+
     private readonly IServiceScopeFactory scopeFactory;
     private readonly ScyllaService scyllaService;
     private readonly ILogger<UuidLookupService> logger;
@@ -39,72 +44,80 @@ public class UuidLookupService
     /// </summary>
     /// <param name="uuid">The auction UUID</param>
     /// <returns>The auction if found, null otherwise</returns>
-    public async Task<SaveAuction> ResolveAuction(Guid uuid)
+    public async Task<SaveAuction> ResolveAuction(Guid uuid) => (await Resolve(uuid, combineVersions: true)).FirstOrDefault();
+
+    /// <summary>Returns the versions from the first tier with a result.</summary>
+    public Task<SaveAuction[]> ResolveVersions(Guid uuid) => Resolve(uuid, combineVersions: false);
+
+    private async Task<SaveAuction[]> Resolve(Guid uuid, bool combineVersions)
     {
-        // 1. MariaDB (recent data)
-        try
+        var dbAuctions = await TryTier("mariadb", uuid, async () =>
         {
-            var dbAuction = await FindInMariaDb(uuid);
-            if (dbAuction != null)
-                return dbAuction;
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "MariaDB lookup failed for {Uuid}", uuid);
-        }
+            var auction = await FindInMariaDb(uuid);
+            if (auction != null)
+                PlayerOptOut.Mask(auction);
+            return auction == null ? null : new[] { auction };
+        });
+        if (dbAuctions != null)
+            return dbAuctions;
 
-        // 2. ScyllaDB and its S3 fallback.
-        try
-        {
-            var scyllaResult = await FindInScylla(uuid);
-            if (scyllaResult != null)
-                return scyllaResult;
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "Scylla lookup failed for {Uuid}", uuid);
-        }
-
-        // 3. R2 archive v2 (auction_locations -> block), the only copy once old rows are deleted from MariaDB and Scylla
         if (archive != null)
         {
-            try
+            var archived = await TryTier("archive", uuid, async () =>
             {
-                var archived = await archive.FindAuctionAsync(uuid);
-                if (archived != null)
-                    return archived;
-            }
-            catch (Exception e)
-            {
-                logger.LogWarning(e, "Archive v2 lookup failed for {Uuid}", uuid);
-            }
+                var auction = await archive.FindAuctionAsync(uuid);
+                return auction == null ? null : new[] { auction };
+            });
+            if (archived != null)
+                return archived;
         }
 
-        logger.LogInformation("UUID {Uuid} not found in MariaDB, ScyllaDB, or the archive", uuid);
-        return null;
+        var scylla = await TryTier("scylla", uuid, async () =>
+        {
+            var versions = await FindInScylla(uuid);
+            foreach (var auction in versions)
+                PlayerOptOut.Mask(auction); // Includes the legacy S3 v1 fallback.
+            return combineVersions && versions.Length > 1 ? new[] { scyllaService.CombineVersions(versions) } : versions;
+        });
+        if (scylla != null)
+        {
+            logger.LogInformation("Scylla fallback found auction {Uuid} ending {End}", uuid, scylla[0].End);
+            return scylla;
+        }
+
+        Misses.Inc();
+        logger.LogInformation("UUID {Uuid} not found in MariaDB, the archive, or Scylla", uuid);
+        return Array.Empty<SaveAuction>();
+    }
+
+    private async Task<SaveAuction[]> TryTier(string tier, Guid uuid, Func<Task<SaveAuction[]>> lookup)
+    {
+        try
+        {
+            var result = await lookup();
+            if (result == null || result.Length == 0)
+                return null;
+            Hits.WithLabels(tier).Inc();
+            return result;
+        }
+        catch (Exception e)
+        {
+            Errors.WithLabels(tier).Inc();
+            logger.LogWarning(e, "Auction lookup in {Tier} failed for {Uuid}", tier, uuid);
+            return null;
+        }
     }
 
     /// <summary>MariaDB tier (a seam for tests).</summary>
     protected virtual async Task<SaveAuction> FindInMariaDb(Guid uuid)
     {
         using var scope = scopeFactory.CreateScope();
-        using var context = scope.ServiceProvider.GetRequiredService<HypixelContext>();
+        var context = scope.ServiceProvider.GetRequiredService<HypixelContext>();
         var uid = AuctionService.Instance.GetId(uuid.ToString("N"));
-        return await context.Auctions
-            .Where(a => a.UId == uid)
-            .Include(a => a.Bids)
-            .Include(a => a.Enchantments)
-            .Include(a => a.NbtData)
-            .Include(a => a.NBTLookup)
-            .Include(a => a.CoopMembers)
-            .AsNoTracking()
-            .FirstOrDefaultAsync();
+        return await context.Auctions.AsNoTracking().WithAuctionDetails()
+            .FirstOrDefaultAsync(a => a.UId == uid);
     }
 
-    /// <summary>Scylla tier (a seam for tests), null when Scylla has no row.</summary>
-    protected virtual async Task<SaveAuction> FindInScylla(Guid uuid)
-    {
-        var scyllaResult = await scyllaService.GetAuction(uuid);
-        return scyllaResult.Length > 0 ? scyllaService.CombineVersions(scyllaResult) : null;
-    }
+    /// <summary>Scylla tier (a seam for tests), including the legacy S3 fallback.</summary>
+    protected virtual Task<SaveAuction[]> FindInScylla(Guid uuid) => scyllaService.GetAuction(uuid);
 }
