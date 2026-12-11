@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Core;
@@ -12,7 +13,6 @@ using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json;
 using RestSharp;
 
 namespace Coflnet.Sky.Auctions.Services;
@@ -171,14 +171,7 @@ public class ExportService : BackgroundService
                     await Finish(request, ExportStatus.Aborted, null);
                 return;
             }
-            try
-            {
-                await SendExportFailureToDiscord(request);
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Failed to send export failure webhook");
-            }
+            await SendExportFailureToDiscord(request);
         }
         finally
         {
@@ -303,14 +296,7 @@ public class ExportService : BackgroundService
         logger.LogInformation("Completed export job {JobId}: {Rows} rows, {Bytes} bytes, months: {ArchiveMonths} from the archive, {MergedMonths} archive plus Scylla, {LiveMonths} from MariaDB",
             request.JobId, rowCount, bytes, months.FromArchive, months.Merged, months.FromLive);
 
-        try
-        {
-            await SendExportSuccessToDiscord(WithDownloadLink(done, DateTime.UtcNow, Sign));
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Failed to send export success webhook");
-        }
+        await SendExportSuccessToDiscord(done, Sign);
     }
 
     public async Task<ExportRequest> RequestExport(ExportRequest request)
@@ -323,9 +309,10 @@ public class ExportService : BackgroundService
         if (string.IsNullOrWhiteSpace(request.ItemTag))
             throw new CoflnetException("missing_item", "ItemTag is required");
 
-        request.DiscordWebhookUrl = string.IsNullOrWhiteSpace(request.DiscordWebhookUrl) ? null : request.DiscordWebhookUrl.Trim();
-        if (request.DiscordWebhookUrl != null && !IsDiscordWebhook(request.DiscordWebhookUrl))
+        var webhook = GetDiscordWebhookUri(request.DiscordWebhookUrl);
+        if (webhook == null && !string.IsNullOrWhiteSpace(request.DiscordWebhookUrl))
             throw new CoflnetException("invalid_webhook", "The Discord webhook url has to look like https://discord.com/api/webhooks/...");
+        request.DiscordWebhookUrl = webhook?.AbsoluteUri;
 
         // columns and filters are checked now, not when the job runs
         _ = new ExportCsvWriter(request.Columns);
@@ -374,14 +361,7 @@ public class ExportService : BackgroundService
         knownJobs[request.JobId] = request;
         pendingJobs.Add(request.JobId, request.ByEmail, request.RequestedAt);
 
-        try
-        {
-            await SendExportQueuedToDiscord(request);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Failed to send export queued webhook");
-        }
+        await SendExportQueuedToDiscord(request);
 
         return request;
     }
@@ -476,8 +456,7 @@ public class ExportService : BackgroundService
 
     /// <summary>
     /// <paramref name="job"/> with <see cref="ExportRequest.SignedUrl"/> signed for the time left and <see cref="ExportRequest.SignedUrlExpiresAt"/>
-    /// set to when the file expires; both null unless the job is done and has a file. This internal API still returns the whole job
-    /// (email, webhook url, S3 key); SkyApi passes on only <c>ArchiveExportSummary</c>.
+    /// set to when the file expires; both null unless the job is done and has a file.
     /// </summary>
     internal static ExportRequest WithDownloadLink(ExportRequest job, DateTime now, Func<string, TimeSpan, string> sign)
     {
@@ -501,15 +480,18 @@ public class ExportService : BackgroundService
             .ToDictionary(kv => kv.Key, kv => kv.Value);
 
     /// <summary>Only Discord webhooks are called: anything else would let a user make this service request any url.</summary>
-    internal static bool IsDiscordWebhook(string url)
+    internal static Uri GetDiscordWebhookUri(string url)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
-            return false;
-        var host = uri.Host.ToLowerInvariant();
-        if (host != "discord.com" && host != "discordapp.com" && host != "ptb.discord.com" && host != "canary.discord.com")
-            return false;
-        // /api/webhooks/{id}/{token} or the versioned /api/v10/webhooks/...
-        return System.Text.RegularExpressions.Regex.IsMatch(uri.AbsolutePath, @"^/api/(v\d+/)?webhooks/[^/]+/[^/]+");
+        if (!Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var uri) || !uri.IsWellFormedOriginalString()
+            || uri.Host is not ("discord.com" or "discordapp.com" or "ptb.discord.com" or "canary.discord.com"))
+            return null;
+
+        // AbsolutePath would silently resolve dot segments and decode escaped token characters.
+        const string webhook = @"\A(?i:https://[a-z.]+)(?::443)?/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+(?:\?[^#]*)?\z";
+        if (!Regex.IsMatch(uri.OriginalString, webhook, RegexOptions.NonBacktracking))
+            return null;
+
+        return uri.Host == "discordapp.com" ? new UriBuilder(uri) { Host = "discord.com" }.Uri : uri;
     }
 
     /// <summary>The message stored for a failed job: the message of our own errors, a generic text for anything unexpected.</summary>
@@ -636,41 +618,76 @@ public class ExportService : BackgroundService
     internal static string NormalizeEmail(string email) => (email ?? string.Empty).Trim().ToLowerInvariant();
     internal static bool IsActive(ExportStatus status) => status is ExportStatus.Pending or ExportStatus.InProgress;
 
-    private async Task SendDiscordWebhook(string webhookUrl, string content, string context)
+    internal async Task SendDiscordWebhook(ExportRequest job, string content, string context, RestClientOptions options = null)
     {
-        if (string.IsNullOrWhiteSpace(webhookUrl) || !IsDiscordWebhook(webhookUrl))
+        if (string.IsNullOrWhiteSpace(job.DiscordWebhookUrl))
             return;
-        var client = new RestClient(new RestClientOptions { FollowRedirects = false, Timeout = TimeSpan.FromSeconds(20) });
-        var webhookRequest = new RestRequest(webhookUrl, Method.Post);
-        var payloadJson = JsonConvert.SerializeObject(new { content });
-        webhookRequest.AddParameter("payload_json", payloadJson, ParameterType.RequestBody);
-        var response = await client.ExecuteAsync(webhookRequest);
-        if (!response.IsSuccessful)
+
+        try
         {
-            logger.LogError("Failed to send {Context} webhook: {Status} {Error}", context, response.StatusCode, response.ErrorMessage);
+            var uri = GetDiscordWebhookUri(job.DiscordWebhookUrl);
+            if (uri == null)
+            {
+                logger.LogWarning("Skipping invalid {Context} webhook for export job {JobId}", context, job.JobId);
+                return;
+            }
+
+            options ??= new RestClientOptions();
+            options.FollowRedirects = false;
+            options.Timeout = TimeSpan.FromSeconds(20);
+            using var client = new RestClient(options);
+            var webhookRequest = new RestRequest(uri, Method.Post)
+                .AddJsonBody(new { content, allowed_mentions = new { parse = Array.Empty<string>() } });
+            var response = await client.ExecuteAsync(webhookRequest);
+            if (!response.IsSuccessful)
+                logger.LogError("Failed to send {Context} webhook for export job {JobId} with status {Status}, response status {ResponseStatus} and exception {ExceptionType}",
+                    context, job.JobId, response.StatusCode, response.ResponseStatus, response.ErrorException?.GetType().Name);
+        }
+        catch (Exception e)
+        {
+            // Transport exceptions can include the full webhook credential.
+            logger.LogError("Failed to send {Context} webhook for export job {JobId} ({ExceptionType})",
+                context, job.JobId, e.GetType().Name);
         }
     }
 
     private Task SendExportQueuedToDiscord(ExportRequest request)
     {
         var content = $"Export of {request.ItemTag} queued (job {request.JobId}). Follow it on https://sky.coflnet.com/exports";
-        return SendDiscordWebhook(request.DiscordWebhookUrl, content, "queued");
+        return SendDiscordWebhook(request, content, "queued");
     }
 
-    private Task SendExportSuccessToDiscord(ExportRequest request)
+    internal async Task SendExportSuccessToDiscord(ExportRequest request, Func<string, TimeSpan, string> sign, RestClientOptions options = null)
+    {
+        if (string.IsNullOrWhiteSpace(request.DiscordWebhookUrl))
+            return;
+
+        try
+        {
+            WithDownloadLink(request, DateTime.UtcNow, sign);
+        }
+        catch (Exception e)
+        {
+            logger.LogError("Failed to sign download link for export job {JobId} ({ExceptionType})", request.JobId, e.GetType().Name);
+        }
+
+        await SendDiscordWebhook(request, ExportSuccessMessage(request), "success", options);
+    }
+
+    internal static string ExportSuccessMessage(ExportRequest request)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"Export of {request.ItemTag} finished: {request.RowCount} rows");
-        if (!string.IsNullOrEmpty(request.SignedUrl))
-            sb.AppendLine($"Download (until <t:{new DateTimeOffset(request.SignedUrlExpiresAt.Value).ToUnixTimeSeconds()}:f>): {request.SignedUrl}");
+        if (!string.IsNullOrEmpty(request.SignedUrl) && request.SignedUrlExpiresAt is DateTime expires)
+            sb.AppendLine($"Download (until <t:{new DateTimeOffset(expires).ToUnixTimeSeconds()}:f>): {request.SignedUrl}");
         sb.AppendLine("All your exports: https://sky.coflnet.com/exports");
-        return SendDiscordWebhook(request.DiscordWebhookUrl, sb.ToString(), "success");
+        return sb.ToString();
     }
 
     private Task SendExportFailureToDiscord(ExportRequest request)
     {
         var content = $"Export of {request.ItemTag} failed (job {request.JobId}): {request.Error}";
-        return SendDiscordWebhook(request.DiscordWebhookUrl, content, "failure");
+        return SendDiscordWebhook(request, content, "failure");
     }
 
     /// <summary>Counts the months an export read from each store, for the completion log line.</summary>
@@ -702,6 +719,15 @@ public class ExportService : BackgroundService
         public DateTime? CompletedAt { get; set; }
         public string Error { get; set; }
         public string DiscordWebhookUrl { get; set; }
+
+        internal ExportRequest ForResponse()
+        {
+            var copy = (ExportRequest)MemberwiseClone();
+            var uri = GetDiscordWebhookUri(DiscordWebhookUrl);
+            // Replace the last path segment and discard the entire query.
+            copy.DiscordWebhookUrl = uri == null ? null : new Uri(uri, "***").AbsoluteUri;
+            return copy;
+        }
 
         /// <summary>A copy without the signed link, which is only ever computed on read.</summary>
         internal ExportRequest ForStorage()
