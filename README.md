@@ -132,6 +132,8 @@ Content-Type: application/json
 - A user may have exports of weight 4 waiting or running (a full export weighs 2), otherwise `too_many_exports`.
 - `DiscordWebhookUrl` is optional and must be a `https://discord.com/api/webhooks/...` url (also
   `discordapp.com`, `ptb.`/`canary.` and versioned `/api/v10/webhooks/...`) (`invalid_webhook`); nothing else is called.
+  Job responses replace the token with `***` and omit the query string. Missing or invalid stored URLs return `null`.
+  Supply the original URL when submitting another export.
 
 #### Files, links and expiry
 
