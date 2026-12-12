@@ -2,8 +2,8 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9
 WORKDIR /build
 # bump to force a fresh clone of the dev and SkyFilter repos (layer cache otherwise reuses an old clone)
 ARG CACHEBUST=20261031
-RUN git init dev && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git && git -C dev fetch --depth=1 origin 2df0f7c7a34c8c04653e4cf7c02ab6805876eb7a && git -C dev checkout --detach FETCH_HEAD
-RUN git clone --depth=1 https://github.com/Coflnet/SkyFilter.git
+RUN git init dev && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git && git -C dev fetch --depth=1 origin f023ec4f9e1a5fad5b5b43e8990d860b53e87835 && git -C dev checkout --detach FETCH_HEAD
+RUN git init SkyFilter && git -C SkyFilter remote add origin https://github.com/Coflnet/SkyFilter.git && git -C SkyFilter fetch --depth=1 origin 686a44dd0c2688fc99e289fd0c6e9dc8d8dfd116 && git -C SkyFilter checkout --detach FETCH_HEAD
 WORKDIR /build/sky
 COPY SkyAuctions.csproj SkyAuctions.csproj
 RUN dotnet restore
