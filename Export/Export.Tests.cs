@@ -2,15 +2,21 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Auctions.Archive;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Core.Archive;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
+using RestSharp;
 using static Coflnet.Sky.Auctions.Services.ExportService;
 
 namespace Coflnet.Sky.Auctions.Services;
@@ -649,6 +655,15 @@ public class ExportServiceRuleTests
     }
 
     [Test]
+    public void SuccessMessageOnlyIncludesALinkWithAnExpiry()
+    {
+        var job = Done(DateTime.UtcNow);
+        Assert.That(ExportSuccessMessage(job), Does.Not.Contain(job.SignedUrl));
+        job.SignedUrlExpiresAt = DateTime.UnixEpoch.AddDays(1);
+        Assert.That(ExportSuccessMessage(job), Does.Contain($"Download (until <t:86400:f>): {job.SignedUrl}"));
+    }
+
+    [Test]
     public void ExpiredAndUnfinishedJobsHaveNoLink()
     {
         var completed = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -676,7 +691,25 @@ public class ExportServiceRuleTests
     [TestCase("https://discord.com/api/webhooks/1/abc", true)]
     [TestCase("https://discordapp.com/api/webhooks/1/abc", true)]
     [TestCase("https://canary.discord.com/api/webhooks/1/abc", true)]
+    [TestCase("https://ptb.discord.com/api/v10/webhooks/123/abc_DEF-1?wait=true", true)]
     [TestCase("https://discord.com/api/v10/webhooks/1/abc", true)]
+    [TestCase(null, false)]
+    [TestCase("", false)]
+    [TestCase("not a url", false)]
+    [TestCase("/api/webhooks/123/token", false)]
+    [TestCase("https://example.test/api/webhooks/123/token", false)]
+    [TestCase("https://discord.com.example.test/api/webhooks/123/token", false)]
+    [TestCase("https://discord.com/api/vX/webhooks/1/abc", false)]
+    [TestCase("https://discord.com/api/webhooks/abc/token", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc.def", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc/", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc/messages", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc/../def", false)]
+    [TestCase("https://discord.com/api/webhooks/1/%61bc", false)]
+    [TestCase("https://@discord.com/api/webhooks/1/abc", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc%2Fmessages", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc#fragment", false)]
+    [TestCase("https://discord.com/api/webhooks/1/abc?bad query", false)]
     [TestCase("https://discord.com/api/webhooks/1", false)]
     [TestCase("https://discord.com/api/v10/channels/1/messages", false)]
     [TestCase("http://discord.com/api/webhooks/1/abc", false)]
@@ -688,7 +721,7 @@ public class ExportServiceRuleTests
     [TestCase("http://169.254.169.254/latest/meta-data", false)]
     public void OnlyDiscordWebhooksAreCalled(string url, bool allowed)
     {
-        Assert.That(IsDiscordWebhook(url), Is.EqualTo(allowed));
+        Assert.That(GetDiscordWebhookUri(url) != null, Is.EqualTo(allowed));
     }
 
     [Test]
@@ -710,6 +743,146 @@ public class ExportServiceRuleTests
     {
         Assert.That(UserFacingError(new CoflnetException("end_in_future", "End time may not be in the future")), Is.EqualTo("End time may not be in the future"));
         Assert.That(UserFacingError(new InvalidDataException("Part 3 of X is labelled Y")), Does.Not.Contain("Part 3"));
+    }
+}
+
+public class DiscordWebhookTests
+{
+    private sealed class WebhookHandler : DelegatingHandler
+    {
+        public Uri Destination;
+        public HttpMethod Method;
+        public string MediaType;
+        public string Body;
+        public bool Disposed;
+        public bool Fail;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Destination = request.RequestUri;
+            Method = request.Method;
+            MediaType = request.Content.Headers.ContentType.MediaType;
+            Body = await request.Content.ReadAsStringAsync(ct);
+            if (Fail)
+                throw new HttpRequestException($"Cannot post to {Destination}");
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private static RestClientOptions Options(WebhookHandler handler) => new()
+    {
+        ConfigureMessageHandler = inner =>
+        {
+            handler.InnerHandler = inner;
+            return handler;
+        }
+    };
+
+    private static ExportService NewService(ILogger<ExportService> logger) =>
+        new(null, null, null, logger, new ConfigurationBuilder().Build());
+
+    private static ExportRequest Job(string url) => new() { JobId = Guid.NewGuid(), DiscordWebhookUrl = url };
+
+    [Test]
+    public async Task PostsJsonWithoutMentionsToTheCanonicalUrl()
+    {
+        using var service = NewService(NullLogger<ExportService>.Instance);
+        var handler = new WebhookHandler();
+        var options = Options(handler);
+        const string content = "@everyone \"quoted\"\n<@123> <@&456>";
+        var job = Job(" https://discordapp.com:443/api/v10/webhooks/123/token_A-1?thread_id=456&wait=true ");
+        await service.SendDiscordWebhook(job, content, "queued", options);
+
+        Assert.That(handler.Destination?.AbsoluteUri, Is.EqualTo("https://discord.com/api/v10/webhooks/123/token_A-1?thread_id=456&wait=true"));
+        Assert.That(handler.Method, Is.EqualTo(HttpMethod.Post));
+        Assert.That(handler.MediaType, Is.EqualTo("application/json"));
+        using var json = JsonDocument.Parse(handler.Body);
+        Assert.That(json.RootElement.GetProperty("content").GetString(), Is.EqualTo(content));
+        Assert.That(json.RootElement.GetProperty("allowed_mentions").GetProperty("parse").GetArrayLength(), Is.Zero);
+        Assert.That(options.FollowRedirects, Is.False);
+        Assert.That(options.Timeout, Is.EqualTo(TimeSpan.FromSeconds(20)));
+        Assert.That(handler.Disposed, Is.True);
+    }
+
+    [Test]
+    public async Task FailedSendLogsStatusWithoutTheWebhookUrl()
+    {
+        var logger = new ListLogger<ExportService>();
+        using var service = NewService(logger);
+        var handler = new WebhookHandler { Fail = true };
+        var job = Job("https://canary.discord.com/api/webhooks/123/example");
+        await service.SendDiscordWebhook(job, "content", "queued", Options(handler));
+
+        var error = logger.Entries.Single(e => e.level == LogLevel.Error).message;
+        Assert.That(error, Does.Contain(job.JobId.ToString()).And.Contain(nameof(HttpRequestException)));
+        Assert.That(error, Does.Contain("queued").And.Contain("response status Error").And.Not.Contain("Cannot post").And.Not.Contain("example"));
+        Assert.That(handler.Disposed, Is.True);
+    }
+
+    [TestCase("queued")]
+    [TestCase("success")]
+    [TestCase("failure")]
+    public async Task ThrownWebhookErrorLogsOnlySafeDiagnostics(string context)
+    {
+        var logger = new ListLogger<ExportService>();
+        using var service = NewService(logger);
+        var job = Job("https://discord.com/api/webhooks/123/example");
+        var options = new RestClientOptions
+        {
+            ConfigureMessageHandler = _ => throw new InvalidOperationException(job.DiscordWebhookUrl)
+        };
+        await service.SendDiscordWebhook(job, "content", context, options);
+
+        var error = logger.Entries.Single(e => e.level == LogLevel.Error).message;
+        Assert.That(error, Does.Contain(context).And.Contain(job.JobId.ToString()).And.Contain(nameof(InvalidOperationException)));
+        Assert.That(error, Does.Not.Contain("example").And.Not.Contain("discord.com"));
+    }
+
+    [Test]
+    public async Task SigningFailureIsLoggedSeparatelyAndSuccessStillLinksToExports()
+    {
+        var logger = new ListLogger<ExportService>();
+        using var service = NewService(logger);
+        var handler = new WebhookHandler();
+        var job = Job("https://discord.com/api/webhooks/123/example");
+        job.Status = ExportStatus.Done;
+        job.CompletedAt = DateTime.UtcNow;
+        job.S3Key = "exports/job.csv";
+        await service.SendExportSuccessToDiscord(job, (_, _) => throw new IOException(job.DiscordWebhookUrl), Options(handler));
+
+        var error = logger.Entries.Single(e => e.level == LogLevel.Error).message;
+        Assert.That(error, Does.Contain("sign").And.Contain(job.JobId.ToString()).And.Contain(nameof(IOException)));
+        Assert.That(error, Does.Not.Contain("example").And.Not.Contain("discord.com"));
+        Assert.That(handler.Body, Does.Contain("finished").And.Contain("sky.coflnet.com/exports").And.Not.Contain("Download"));
+    }
+
+    [Test]
+    public async Task InvalidStoredWebhookIsSkipped()
+    {
+        var logger = new ListLogger<ExportService>();
+        using var service = NewService(logger);
+        var handler = new WebhookHandler();
+        var job = Job("https://discord.com/api/webhooks/1/example#fragment");
+        await service.SendDiscordWebhook(job, "content", "success", Options(handler));
+        Assert.That(handler.Destination, Is.Null);
+        var warning = logger.Entries.Single(e => e.level == LogLevel.Warning && e.message.Contains("webhook")).message;
+        Assert.That(warning, Does.Contain("success").And.Contain(job.JobId.ToString()).And.Not.Contain("example").And.Not.Contain("discord.com"));
+    }
+
+    [Test]
+    public async Task MissingWebhookIsQuiet()
+    {
+        var logger = new ListLogger<ExportService>();
+        using var service = NewService(logger);
+        logger.Entries.Clear();
+        await service.SendDiscordWebhook(Job(null), "content", "failure", Options(new WebhookHandler()));
+        Assert.That(logger.Entries, Is.Empty);
     }
 }
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Coflnet.Sky.Core;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
@@ -103,6 +104,50 @@ public class ExportJobStoreTests
         End = new DateTime(2026, 12, 1),
         Status = status
     };
+
+    [Test]
+    public async Task InvalidWebhookIsRejectedBeforeQueueing()
+    {
+        var store = new InMemoryJobs();
+        using var service = NewService(store);
+        var request = Job();
+        request.DiscordWebhookUrl = "https://discord.com/api/webhooks/1/abc/messages";
+
+        var error = Assert.ThrowsAsync<CoflnetException>(() => service.RequestExport(request));
+        Assert.That(error.Slug, Is.EqualTo("invalid_webhook"));
+        Assert.That(await store.GetJobs(Email), Is.Empty);
+    }
+
+    [Test]
+    public async Task AllJobListsMaskWebhookTokensAndDiscardQueriesWithoutChangingStoredJobs()
+    {
+        var store = new InMemoryJobs();
+        using var service = NewService(store);
+        var controller = new ExportController(service);
+        var pending = Job();
+        var done = Job(ExportStatus.Done);
+        const string prefix = "https://ptb.discord.com/api/v10/webhooks/123/";
+        pending.DiscordWebhookUrl = done.DiscordWebhookUrl = prefix + "example?thread_id=456";
+        await store.TrySave(pending, null);
+        await store.TrySave(done, null);
+
+        var masked = prefix + "***";
+        Assert.That((await controller.GetJobs(Email)).Select(j => j.DiscordWebhookUrl), Is.EqualTo(new[] { masked, masked }));
+        Assert.That((await controller.LegacyGetExport(Email)).Select(j => j.DiscordWebhookUrl), Is.EqualTo(new[] { masked, masked }));
+        Assert.That((await controller.GetScheduled(Email)).Single().DiscordWebhookUrl, Is.EqualTo(masked));
+        Assert.That((await controller.GetExports(Email)).Single().DiscordWebhookUrl, Is.EqualTo(masked));
+        Assert.That((await store.GetJob(Email, pending.JobId)).DiscordWebhookUrl, Is.EqualTo(pending.DiscordWebhookUrl));
+    }
+
+    [TestCase(null)]
+    [TestCase("https://discord.com/api/webhooks/123/example/messages")]
+    public void MissingOrMalformedWebhooksAreOmittedFromResponses(string url)
+    {
+        var job = Job();
+        job.DiscordWebhookUrl = url;
+        Assert.That(job.ForResponse().DiscordWebhookUrl, Is.Null);
+        Assert.That(job.DiscordWebhookUrl, Is.EqualTo(url));
+    }
 
     [Test]
     public async Task ASecondPodCanListAndAbortAPendingJob()
