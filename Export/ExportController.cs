@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 
@@ -20,25 +19,25 @@ public class ExportController : ControllerBase
     [HttpPost("jobs")]
     public async Task<ExportService.ExportRequest> RequestExport([FromBody] ExportService.ExportRequest request)
     {
-        return (await exportService.RequestExport(request)).ForResponse();
+        return await exportService.RequestExport(request);
     }
 
     [HttpGet("jobs/{email}")]
     public async Task<IEnumerable<ExportService.ExportRequest>> GetJobs(string email)
     {
-        return (await exportService.GetJobs(email)).Select(job => job.ForResponse());
+        return await exportService.GetJobs(email);
     }
 
     [HttpGet("jobs/{email}/scheduled")]
     public async Task<IEnumerable<ExportService.ExportRequest>> GetScheduled(string email)
     {
-        return (await exportService.GetScheduled(email)).Select(job => job.ForResponse());
+        return await exportService.GetScheduled(email);
     }
 
     [HttpGet("jobs/{email}/exports")]
     public async Task<IEnumerable<ExportService.ExportRequest>> GetExports(string email)
     {
-        return (await exportService.GetExports(email)).Select(job => job.ForResponse());
+        return await exportService.GetExports(email);
     }
 
     [HttpPost("jobs/{email}/{jobId:guid}/abort")]
@@ -55,8 +54,10 @@ public class ExportController : ControllerBase
 
     // Legacy routes kept for compatibility.
     [HttpPost]
-    public Task<ExportService.ExportRequest> LegacyRequestExport([FromBody] ExportService.ExportRequest request)
-        => RequestExport(request);
+    public async Task<ExportService.ExportRequest> LegacyRequestExport([FromBody] ExportService.ExportRequest request)
+    {
+        return await exportService.RequestExport(request);
+    }
 
     [HttpDelete("{email}")]
     public async Task LegacyCancelExport(string email)
@@ -69,6 +70,8 @@ public class ExportController : ControllerBase
     }
 
     [HttpGet("{email}")]
-    public Task<IEnumerable<ExportService.ExportRequest>> LegacyGetExport(string email)
-        => GetJobs(email);
+    public async Task<IEnumerable<ExportService.ExportRequest>> LegacyGetExport(string email)
+    {
+        return await exportService.GetJobs(email);
+    }
 }
