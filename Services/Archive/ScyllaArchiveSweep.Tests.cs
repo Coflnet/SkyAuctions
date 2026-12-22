@@ -325,6 +325,61 @@ public class ScyllaArchiveSweepTests
         Assert.That(events, Is.Empty, "a finished sweep only reads the sweep_complete marker");
     }
 
+    [TestCase(null, false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z", false, Description = "written by an older image")]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202008..202009|LocalOne", true)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202007..202010|LocalOne", true)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202008..202008|LocalOne", false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202009..202009|LocalOne", false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202008..202009|All", false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|x..y|LocalOne", false)]
+    public void SweepComplete_OnlyCountsForTheScopeItWasWrittenFor(string value, bool covers)
+        => Assert.That(ScyllaArchiveMarkerKeys.CoversSweep(value, Options()), Is.EqualTo(covers));
+
+    [Test]
+    public async Task WidenedRange_IsSweptWithoutDeletingSweepComplete_EvenWhenAnOldImageWritesItAgain()
+    {
+        const string oldFormat = "2026-12-01T00:00:00.0000000Z";
+        markers.Values[ScyllaArchiveMarkerKeys.SweepComplete] = oldFormat; // the narrower sweep (through August) is complete
+        Imported(Aug);
+        AddScylla(Scylla(1, InSep(3)));
+
+        Assert.That(await sweep.Run(), Is.Zero);
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Is.EqualTo(oldFormat), "kept, so an old pod next to this one stays idle");
+
+        Sentinel(Sep);
+        Assert.That(await sweep.Run(), Is.EqualTo(1));
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Does.EndWith("|202008..202009|LocalOne"));
+
+        markers.Values[ScyllaArchiveMarkerKeys.SweepComplete] = oldFormat; // old pod during the rolling update
+        Imported(Sep);
+        Assert.That(await sweep.Run(), Is.Zero);
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Does.EndWith("|202008..202009|LocalOne"));
+    }
+
+    [Test]
+    public async Task ImportedMonthsWithAListOfAnotherScope_AreScannedAgainBeforeTheSweepCountsAsComplete()
+    {
+        Imported(Aug);
+        Imported(Sep);
+        AddScylla(Scylla(1, InSep(3)));
+        await sweep.Run();
+        Assert.That(sweep.PartitionScans, Is.EqualTo(1));
+
+        var partitions = sweep.PartitionList.ToList();
+        sweep = Sweep(("ARCHIVE:SCAN_CONSISTENCY", "ALL"));
+        sweep.PartitionList.AddRange(partitions);
+        Imported(Aug);
+        Imported(Sep);
+        await sweep.Run();
+
+        Assert.That(sweep.PartitionScans, Is.EqualTo(1), "the audit needs a list scanned at ALL");
+        Assert.That((await store.ReadMetaAsync<ScyllaPartitionList>(ScyllaArchiveSweep.PartitionListKey)).Consistency, Is.EqualTo("All"));
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Does.EndWith("|All"));
+        await sweep.Run();
+        Assert.That(sweep.PartitionScans, Is.EqualTo(1));
+    }
+
     [Test]
     public async Task PipelineGate_TheNextMonthWaitsForTheImportOfThePreviousMonth()
     {

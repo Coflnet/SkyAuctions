@@ -36,7 +36,7 @@ namespace Coflnet.Sky.Auctions.Archive
     {
         /// <summary>Common prefix.</summary>
         public const string Prefix = "auctions_archive:v2:";
-        /// <summary>Set when every month in scope is complete.</summary>
+        /// <summary>Set when every month in scope is complete (<see cref="SweepCompleteValue"/>); only counts for a scope it covers (<see cref="CoversSweep"/>).</summary>
         public const string SweepComplete = Prefix + "sweep_complete";
         /// <summary>Prefix of the partition scan progress (deleted when the scan completed and its result is cached in R2).</summary>
         public const string PartitionScanPrefix = Prefix + "partitions:";
@@ -44,6 +44,25 @@ namespace Coflnet.Sky.Auctions.Archive
         public const string PartitionScanFound = PartitionScanPrefix + "found";
         /// <summary><c>{nextRange}/{rangeCount}/{oldestMonth}/{newestMonth}/{consistency}</c>; another range count, scope or consistency restarts the scan.</summary>
         public const string PartitionScanNext = PartitionScanPrefix + "next_range";
+
+        /// <summary>Value of <see cref="SweepComplete"/>: <c>{iso}|{oldestMonth}..{newestMonth}|{consistency}</c>, the months swept and the consistency of the partition scan.</summary>
+        public static string SweepCompleteValue(DateTime at, ScyllaArchiveOptions options)
+            => FormattableString.Invariant($"{Iso(at)}|{options.OldestMonth}..{options.NewestMonth}|{options.ScanConsistency}");
+
+        /// <summary>
+        /// Does a <see cref="SweepComplete"/> value cover the configured months at the configured scan consistency? False for the value images before
+        /// this format wrote (only the time), whatever they swept.
+        /// </summary>
+        public static bool CoversSweep(string value, ScyllaArchiveOptions options)
+        {
+            var parts = value?.Split('|');
+            var months = parts?.Length == 3 ? parts[1].Split("..") : null;
+            return months?.Length == 2
+                && int.TryParse(months[0], NumberStyles.None, CultureInfo.InvariantCulture, out var oldest)
+                && int.TryParse(months[1], NumberStyles.None, CultureInfo.InvariantCulture, out var newest)
+                && oldest <= options.OldestMonth && newest >= options.NewestMonth
+                && parts[2] == options.ScanConsistency.ToString();
+        }
 
         /// <summary>Set member of a partition.</summary>
         public static string Partition(string tag, short timeKey) => tag + ":" + timeKey.ToString(CultureInfo.InvariantCulture);

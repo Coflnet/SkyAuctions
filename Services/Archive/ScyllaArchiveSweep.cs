@@ -32,6 +32,10 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <summary>Consistency level of the scan; null in lists written before it was recorded, those were scanned at LocalOne.</summary>
         [Key(4)] public string Consistency { get; set; }
 
+        /// <summary>Usable for exactly the configured months and scan consistency (whatever its age)?</summary>
+        public bool IsFor(ScyllaArchiveOptions options)
+            => Partitions != null && OldestMonth == options.OldestMonth && NewestMonth == options.NewestMonth && IsScannedAt(options.ScanConsistency);
+
         /// <summary>True if the list was scanned at this consistency level.</summary>
         public bool IsScannedAt(ConsistencyLevel consistency) => (Consistency ?? nameof(ConsistencyLevel.LocalOne)) == consistency.ToString();
     }
@@ -275,7 +279,8 @@ namespace Coflnet.Sky.Auctions.Archive
             lastPassWaitingForImport = false;
             nameResolver = null; // reloaded (lazily) once per pass
             await DropOutOfRangeRedoKeysAsync(options).ConfigureAwait(false);
-            if (await markers.GetAsync(ScyllaArchiveMarkerKeys.SweepComplete).ConfigureAwait(false) != null)
+            // a marker of a narrower scope (or of an older image) is ignored, not deleted: an old pod still running next to this one stays idle with it
+            if (ScyllaArchiveMarkerKeys.CoversSweep(await markers.GetAsync(ScyllaArchiveMarkerKeys.SweepComplete).ConfigureAwait(false), options))
             {
                 if (!await AnyRedoRequestedAsync(options).ConfigureAwait(false))
                 {
@@ -324,8 +329,7 @@ namespace Coflnet.Sky.Auctions.Archive
                     return 0;
                 if (month == options.NewestMonth)
                 {
-                    await markers.SetAsync(ScyllaArchiveMarkerKeys.SweepComplete, ScyllaArchiveMarkerKeys.Iso(DateTime.UtcNow)).ConfigureAwait(false);
-                    LogCompleteOnce(options);
+                    await FinishSweepAsync(nowUtc, options, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -334,10 +338,26 @@ namespace Coflnet.Sky.Auctions.Archive
                 return 1;
             }
             // every month in scope is imported (also covers lost Redis markers)
-            await markers.SetAsync(ScyllaArchiveMarkerKeys.SweepComplete, ScyllaArchiveMarkerKeys.Iso(DateTime.UtcNow)).ConfigureAwait(false);
-            LogCompleteOnce(options);
+            await FinishSweepAsync(nowUtc, options, cancellationToken).ConfigureAwait(false);
             return 0;
         }
+
+        /// <summary>Mark the sweep complete, but only with a stored partition list of this scope: the audit needs it and nothing scans once the marker is set.</summary>
+        private async Task FinishSweepAsync(DateTime nowUtc, ScyllaArchiveOptions options, CancellationToken cancellationToken)
+        {
+            if (!await HasPartitionListAsync(options, cancellationToken).ConfigureAwait(false))
+                await GetPartitionsAsync(nowUtc, options, cancellationToken).ConfigureAwait(false);
+            if (!await HasPartitionListAsync(options, cancellationToken).ConfigureAwait(false))
+            {
+                logger.LogWarning("Scylla archive: every month is done but the partition list could not be stored; retried next pass");
+                return;
+            }
+            await markers.SetAsync(ScyllaArchiveMarkerKeys.SweepComplete, ScyllaArchiveMarkerKeys.SweepCompleteValue(DateTime.UtcNow, options)).ConfigureAwait(false);
+            LogCompleteOnce(options);
+        }
+
+        private async Task<bool> HasPartitionListAsync(ScyllaArchiveOptions options, CancellationToken cancellationToken)
+            => (await meta.ReadMetaAsync<ScyllaPartitionList>(PartitionListKey, cancellationToken).ConfigureAwait(false))?.IsFor(options) == true;
 
         private async Task<bool> AnyRedoRequestedAsync(ScyllaArchiveOptions options)
         {
@@ -679,11 +699,8 @@ namespace Coflnet.Sky.Auctions.Archive
             {
                 logger.LogWarning(ex, "Scylla archive: cached partition list unreadable, rescanning");
             }
-            var fresh = cached != null
-                && cached.OldestMonth == options.OldestMonth && cached.NewestMonth == options.NewestMonth
-                && cached.IsScannedAt(options.ScanConsistency)
-                && cached.CreatedAt > nowUtc.AddDays(-options.PartitionListMaxAgeDays) && cached.CreatedAt <= nowUtc.AddDays(1)
-                && cached.Partitions != null;
+            var fresh = cached?.IsFor(options) == true
+                && cached.CreatedAt > nowUtc.AddDays(-options.PartitionListMaxAgeDays) && cached.CreatedAt <= nowUtc.AddDays(1);
             if (!fresh)
             {
                 var found = await ScanPartitionsAsync(options, cancellationToken).ConfigureAwait(false);
