@@ -31,6 +31,8 @@ public class ScyllaArchiveAuditTests
         public readonly List<(string tag, short key, int page)> Fetches = new();
         public readonly List<TimeSpan> Delays = new();
         public readonly HashSet<int> Imported = new() { Aug, Sep, Oct };
+        /// <summary>Import times other than long before <see cref="Now"/>.</summary>
+        public readonly Dictionary<int, DateTime> ImportedAt = new();
         public ConsistencyLevel LastConsistency;
         public int FailPartitionsAfter = int.MaxValue;
         public readonly HashSet<(string tag, short key)> Unreadable = new();
@@ -73,7 +75,8 @@ public class ScyllaArchiveAuditTests
         protected override Task<IReadOnlyList<ScyllaAuditRow>> FetchRowsByUidAsync(long uid, ConsistencyLevel consistency, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<ScyllaAuditRow>>(ByUid.TryGetValue(uid, out var rows) ? rows : new List<ScyllaAuditRow>());
 
-        protected override Task<bool> IsMonthImportedAsync(int month, CancellationToken cancellationToken) => Task.FromResult(Imported.Contains(month));
+        protected override Task<DateTime?> MonthImportedAtAsync(int month, CancellationToken cancellationToken)
+            => Task.FromResult<DateTime?>(!Imported.Contains(month) ? null : ImportedAt.TryGetValue(month, out var at) ? at : Now.AddDays(-30));
 
         protected override int NextInt(int max) => 0;
 
@@ -91,7 +94,9 @@ public class ScyllaArchiveAuditTests
             return Task.CompletedTask;
         }
 
-        public Task<int> Run() => RunOnceAsync(Now, CancellationToken.None);
+        public Task<int> Run() => RunAt(Now);
+
+        public Task<int> RunAt(DateTime passStart) => RunOnceAsync(passStart, CancellationToken.None);
     }
 
     private class SimulatedCrash : Exception
@@ -558,6 +563,93 @@ public class ScyllaArchiveAuditTests
 
         store.Objects.Remove(AuctionBlobKeys.Meta(ScyllaArchiveSweep.PartitionListKey));
         Assert.That(await audit.Run(), Is.Zero);
+    }
+
+    /// <summary>One HYPERION partition 2020-09-30 .. 2020-10-06 with a row in each month; only the September row is archived.</summary>
+    private SaveAuction SpanningPartitionWithoutOctoberInR2(params (string, string)[] config)
+    {
+        audit = Audit(config);
+        var sepRow = Maria(1, new DateTime(2020, 9, 30, 12, 0, 0, DateTimeKind.Utc));
+        var octRow = Maria(2, new DateTime(2020, 10, 2, 12, 0, 0, DateTimeKind.Utc));
+        ArchiveMaria(Hyperion, HyperionId, Sep, sepRow);
+        AddScylla(Row(Raw(sepRow)), Row(Raw(octRow)));
+        audit.Imported.Remove(Oct);
+        return octRow;
+    }
+
+    private void ImportOctober(DateTime at)
+    {
+        audit.Imported.Add(Oct);
+        audit.ImportedAt[Oct] = at;
+    }
+
+    private static readonly (string, string)[] SepToOct = { ("ARCHIVE:OLDEST_MONTH", "2020-09"), ("ARCHIVE:NEWEST_MONTH", "2020-10") };
+
+    [Test]
+    public async Task MonthWithASpanningPartition_WaitsForTheImportOfTheNextMonth_InsteadOfReportingItsRowsMissing()
+    {
+        var octRow = SpanningPartitionWithoutOctoberInR2(SepToOct);
+
+        Assert.That(await audit.Run(), Is.Zero);
+        Assert.That(Result(Sep), Is.Null, "no verdict before October is imported");
+        Assert.That(audit.Fetches, Is.Empty);
+
+        ArchiveMaria(Hyperion, HyperionId, Oct, octRow);
+        ImportOctober(Now.AddHours(1));
+        Assert.That(await audit.Run(), Is.Zero, "imported after the pass started: the next pass");
+        Assert.That(await audit.RunAt(Now.AddHours(2)), Is.EqualTo(2));
+        foreach (var month in new[] { Sep, Oct })
+            Assert.That(Result(month).ClassCounts, Is.EquivalentTo(new Dictionary<string, long> { [AuditClass.Equal] = 2 }));
+    }
+
+    [Test]
+    public async Task SpanningPartition_RowThatNeverReachedR2_StaysMissingInBothMonths()
+    {
+        SpanningPartitionWithoutOctoberInR2(SepToOct);
+        ImportOctober(Now.AddHours(-1)); // imported, but the row is not in R2
+
+        Assert.That(await audit.Run(), Is.EqualTo(2));
+        Assert.That(await audit.RunAt(Now.AddDays(1)), Is.Zero);
+
+        foreach (var month in new[] { Sep, Oct })
+            Assert.That(Count(Result(month), AuditClass.Missing), Is.EqualTo(1), $"in {month}");
+    }
+
+    [Test]
+    public async Task NewestMonth_IsAuditedWithoutTheMonthBeyondTheSweepRange_AndAgainOnceThatIsImported()
+    {
+        var octRow = SpanningPartitionWithoutOctoberInR2(); // sweep range August..September
+
+        Assert.That(await audit.Run(), Is.EqualTo(2));
+        Assert.That(Count(Result(Sep), AuditClass.Missing), Is.EqualTo(1), "October's row is not archived yet");
+        Assert.That(audit.Log.Entries.Any(e => e.message.Contains("shares partitions with 2020-10")), Is.True);
+        Assert.That(await audit.RunAt(Now.AddHours(1)), Is.Zero, "kept until October is imported");
+
+        ArchiveMaria(Hyperion, HyperionId, Oct, octRow);
+        ImportOctober(Now.AddHours(2));
+        Assert.That(await audit.RunAt(Now.AddHours(3)), Is.EqualTo(1));
+        Assert.That(Result(Sep).ClassCounts, Is.EquivalentTo(new Dictionary<string, long> { [AuditClass.Equal] = 2 }));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ResultOrCheckpointFromBeforeAnImport_StartsOver_AndWaitsWhileTheNextMonthIsMissing(bool complete)
+    {
+        var octRow = SpanningPartitionWithoutOctoberInR2(SepToOct);
+        // what the audit wrote before it waited for the neighbouring months
+        var partitions = partitionList.Select(p => (p.Tag, p.Key)).ToList();
+        await store.WriteMetaAsync(ScyllaArchiveAudit.ResultKey(Sep), new ScyllaAuditMonth
+        {
+            Month = Sep, Consistency = "All", AuditedAt = Now, CompletedAt = complete ? Now : null, TotalPartitions = 1, NextPartition = 1,
+            PartitionListSha256 = ScyllaArchiveAudit.PartitionListHash(partitions), ClassCounts = new() { [AuditClass.Equal] = 1, [AuditClass.Missing] = 1 },
+        });
+        Assert.That(await audit.RunAt(Now.AddHours(1)), Is.Zero);
+
+        ArchiveMaria(Hyperion, HyperionId, Oct, octRow);
+        ImportOctober(Now.AddHours(2));
+        Assert.That(await audit.RunAt(Now.AddHours(3)), Is.EqualTo(2));
+
+        Assert.That(Result(Sep).ClassCounts, Is.EquivalentTo(new Dictionary<string, long> { [AuditClass.Equal] = 2 }));
     }
 
     [Test]

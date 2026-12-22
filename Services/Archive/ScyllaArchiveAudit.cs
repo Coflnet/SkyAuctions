@@ -406,16 +406,68 @@ public class ScyllaArchiveAudit : BackgroundService
         var listHash = PartitionListHash(partitions);
         var key = ResultKey(month);
         var (existing, etag) = await meta.ReadMetaVersionedAsync<ScyllaAuditMonth>(key, cancellationToken).ConfigureAwait(false);
-        if (IsComplete(existing, options, listHash))
+        var imports = await ReadImportsAsync(month, partitions, cancellationToken).ConfigureAwait(false);
+        if (IsComplete(existing, options, listHash) && imports.AllBefore(existing.AuditedAt))
             return await FinishedMonthAsync(existing, options, key, etag, cancellationToken).ConfigureAwait(false);
-        if (!await IsMonthImportedAsync(month, cancellationToken).ConfigureAwait(false))
+        if (!imports.AllBefore(nowUtc))
         {
-            logger.LogInformation("Scylla audit: {Month} is not imported by SkyIndexer yet (no scylla_at on its sentinel); skipped for now", ArchiveMonths.Format(month));
+            logger.LogInformation("Scylla audit: {Month} waits: its partitions hold rows of {Months}, which SkyIndexer had not imported when this pass started (no scylla_at on the sentinel); skipped for now",
+                ArchiveMonths.Format(month), string.Join(", ", imports.NotBefore(nowUtc).Select(ArchiveMonths.Format)));
             return false;
+        }
+        foreach (var outside in imports.OutsideSweep)
+            logger.LogWarning("Scylla audit: {Month} shares partitions with {Outside}, which is outside the sweep range and not imported; its rows that are not archived count as missing, and the audit is repeated once it is imported",
+                ArchiveMonths.Format(month), ArchiveMonths.Format(outside));
+        // a checkpoint older than one of the imports holds verdicts from before it
+        if (existing != null && !imports.AllBefore(existing.AuditedAt))
+        {
+            logger.LogInformation("Scylla audit: {Month} starts over, a month its partitions hold rows of was imported after {AuditedAt:O}", ArchiveMonths.Format(month), existing.AuditedAt);
+            existing = null;
         }
         var state = ResumeOrStart(existing, month, partitions.Count, listHash, options, nowUtc);
         etag = await AuditPartitionsAsync(state, partitions, options, key, etag, cancellationToken).ConfigureAwait(false);
         return await CompleteMonthAsync(state, options, key, etag, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// When SkyIndexer imported the months one month's partitions hold rows of. A row of a month without import has no location yet and would be
+    /// reported missing, so a verdict only counts when every one of these imports is older than the audit (<see cref="ScyllaAuditMonth.AuditedAt"/>
+    /// is the start of the pass, before anything was read).
+    /// </summary>
+    private sealed record MonthImports(Dictionary<int, DateTime?> ImportedAt, List<int> OutsideSweep)
+    {
+        public bool AllBefore(DateTime auditedAt) => !NotBefore(auditedAt).Any();
+
+        public IEnumerable<int> NotBefore(DateTime auditedAt)
+            => ImportedAt.Where(m => !(m.Value <= auditedAt) && !OutsideSweep.Contains(m.Key)).Select(m => m.Key).Order();
+    }
+
+    /// <summary>The month and the neighbours its partitions reach into. A neighbour outside the sweep range is not waited for: it may never be imported.</summary>
+    private async Task<MonthImports> ReadImportsAsync(int month, List<(string Tag, short TimeKey)> partitions, CancellationToken cancellationToken)
+    {
+        var sweep = ScyllaArchiveOptions.ForSweep(config);
+        var imports = new MonthImports(new Dictionary<int, DateTime?>(), new List<int>());
+        foreach (var spanned in MonthsSpanned(month, partitions))
+        {
+            var importedAt = await MonthImportedAtAsync(spanned, cancellationToken).ConfigureAwait(false);
+            imports.ImportedAt[spanned] = importedAt;
+            if (importedAt == null && spanned != month && (spanned < sweep.OldestMonth || spanned > sweep.NewestMonth))
+                imports.OutsideSweep.Add(spanned);
+        }
+        return imports;
+    }
+
+    /// <summary>The month plus the previous and next one when a partition reaches into them (a partition is at most 7 days long).</summary>
+    internal static List<int> MonthsSpanned(int month, IReadOnlyCollection<(string Tag, short TimeKey)> partitions)
+    {
+        var (start, end) = ArchiveMonths.MonthRange(month);
+        var ranges = partitions.Select(p => ScyllaArchiveRows.PartitionRange(p.Tag, p.TimeKey)).ToList();
+        var months = new List<int> { month };
+        if (ranges.Any(r => r.Start < start))
+            months.Add(ArchiveMonths.Previous(month));
+        if (ranges.Any(r => r.End > end))
+            months.Add(ArchiveMonths.Next(month));
+        return months;
     }
 
     private static bool IsComplete(ScyllaAuditMonth state, ScyllaArchiveAuditOptions options, string listHash)
@@ -1000,12 +1052,12 @@ public class ScyllaArchiveAudit : BackgroundService
         return rows.Select(r => new ScyllaColumnInfo(r.GetValue<string>("column_name"), r.GetValue<string>("kind"), r.GetValue<string>("type"))).ToList();
     }
 
-    /// <summary>Has SkyIndexer imported the month (sentinel <c>scylla_at</c>)? Without it the archive does not hold the Scylla-only rows yet. Read only.</summary>
-    protected virtual async Task<bool> IsMonthImportedAsync(int month, CancellationToken cancellationToken)
+    /// <summary>When SkyIndexer finished importing the month (sentinel <c>scylla_at</c>, UTC, set after every location was written), null while it has not. Read only.</summary>
+    protected virtual async Task<DateTime?> MonthImportedAtAsync(int month, CancellationToken cancellationToken)
     {
         var index = ArchiveMonths.ToIndex(month);
         using var db = new ArchiveContext();
-        return await db.ArchivedMonths.AsNoTracking().AnyAsync(m => m.TagId == 0 && m.Month == index && m.ScyllaAt != null, cancellationToken).ConfigureAwait(false);
+        return await db.ArchivedMonths.AsNoTracking().Where(m => m.TagId == 0 && m.Month == index).Select(m => m.ScyllaAt).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<T> TimedAsync<T>(string step, Task<T> work)
