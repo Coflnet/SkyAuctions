@@ -56,12 +56,12 @@ public class ExportRowSource
 
     /// <param name="archive">Null when the archive is not configured: then every month is read from MariaDB.</param>
     /// <param name="live">The MariaDB source.</param>
-    /// <param name="scylla">The source for missing rows of partially archived months.</param>
+    /// <param name="scylla">The source for missing rows of partially archived months, or null when Scylla auction reads are disabled.</param>
     public ExportRowSource(IExportArchive archive, IExportLive live, IExportLive scylla)
     {
         this.archive = archive;
         this.live = live ?? throw new ArgumentNullException(nameof(live));
-        this.scylla = scylla ?? throw new ArgumentNullException(nameof(scylla));
+        this.scylla = scylla;
     }
 
     /// <summary>Called with the month (<c>yyyyMM</c>) and where it is read from, before its rows.</summary>
@@ -107,6 +107,8 @@ public class ExportRowSource
             var to = end < monthEnd ? end : monthEnd;
             var source = !archived.TryGetValue(month, out var complete) ? MonthSource.MariaDb
                 : complete ? MonthSource.Archive : MonthSource.ArchiveAndScylla;
+            if (source == MonthSource.ArchiveAndScylla && scylla == null)
+                throw new CoflnetException("archive_incomplete", $"The auctions of {monthStart:yyyy-MM} are not completely archived yet, please try a different time range");
             OnMonth?.Invoke(month, source);
             if (source == MonthSource.MariaDb)
             {
@@ -272,10 +274,10 @@ public class MariaDbExportLive : IMariaDbAuctions
         return ToPlayerRows(await PlayerQuery(db.Auctions, sellerId, before, amount).WithAuctionDetails().AsSplitQuery().ToListAsync());
     }
 
-    /// <summary>Ordered by id like the player page of SkyApi: that is the order of the SellerId index, sorting by End would load every auction of the player.</summary>
+    /// <summary>Order before limiting so an older listing that ended later is not skipped by the next page.</summary>
     internal static IQueryable<SaveAuction> PlayerQuery(IQueryable<SaveAuction> auctions, int sellerId, DateTime before, int amount)
         => auctions.AsNoTracking().Where(a => a.SellerId == sellerId && a.End < before)
-            .OrderByDescending(a => a.Id).Take(Math.Min(amount, MaxPlayerAuctions));
+            .OrderByDescending(a => a.End).ThenByDescending(a => a.Id).Take(Math.Min(amount, MaxPlayerAuctions));
 
     /// <summary>Loaded rows as they are returned: opted-out players masked, times marked as UTC, newest first.</summary>
     internal static List<SaveAuction> ToPlayerRows(IEnumerable<SaveAuction> rows)

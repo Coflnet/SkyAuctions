@@ -253,7 +253,10 @@ writes MariaDB** (its `DBConnection` is a read-only user): it writes R2 objects 
 `ScyllaArchiveImportWorker` does every MariaDB write.
 
 - **Scope:** months `ARCHIVE:OLDEST_MONTH` .. `ARCHIVE:NEWEST_MONTH` (defaults 2019-07 .. 2021-03, the months where MariaDB only
-  holds leftovers). The sweep never goes past `NEWEST_MONTH`.
+  holds leftovers). The sweep never goes past `NEWEST_MONTH`, or `ARCHIVE:SWEEP_NEWEST_MONTH` when that is set. Item exports read Scylla for
+  archived months up to `NEWEST_MONTH` without `scylla_at` and fail when Scylla does; `SWEEP_NEWEST_MONTH` extends the sweep and the audit
+  without giving those later months that dependency. A `SWEEP_NEWEST_MONTH` that is no month or lies before `OLDEST_MONTH` is logged as
+  an error and ignored.
 - **MariaDB, read only:** the month sentinel (`archived_months` row with `tag_id = 0`: exists? `scylla_at`?), the tag's row
   (parts, rows, sold rows, sha256, source; read as a projection), `auction_tags` ids and `auction_locations` (superseded check).
   At start one cheap sentinel query verifies the connection; failures log
@@ -261,14 +264,24 @@ writes MariaDB** (its `DBConnection` is a read-only user): it writes R2 objects 
 - **Partition list:** the partition keys of `weekly_auctions_2` come from a token-range scan, because one
   `SELECT DISTINCT tag, timekey` over the 925 GB table times out (production, 2026-10-23). The ring is cut into
   `PARTITION_SCAN_RANGES` (default 4096) ranges, each read with a prepared
-  `SELECT DISTINCT tag, timekey ... WHERE token(tag, timekey) > ? AND token(tag, timekey) <= ? BYPASS CACHE` (LocalOne, 1000 keys
+  `SELECT DISTINCT tag, timekey ... WHERE token(tag, timekey) > ? AND token(tag, timekey) <= ? BYPASS CACHE` (`SCAN_CONSISTENCY`, 1000 keys
   per page, `PAGE_PAUSE_MS` between ranges). A page that times out is retried up to `PAGE_RETRIES` times (2/4/8 s); a range that
   still fails is halved, at most 8 times, before the pass fails. Only partitions that can overlap the months in scope are kept.
   Progress lives in Redis (`auctions_archive:v2:partitions:found` set, `auctions_archive:v2:partitions:next_range` =
-  `{next}/{ranges}/{oldest}/{newest}`), so a restart continues with the next range; another range count or scope restarts.
+  `{next}/{ranges}/{oldest}/{newest}/{consistency}`), so a restart continues with the next range; another range count, scope or consistency restarts.
   When the last range is done the list is cached in R2 (`auctions/v2/_meta/scylla_partitions.msgpack.br`, reused for
   `PARTITION_LIST_MAX_AGE_DAYS`) and the Redis progress is deleted. Gauges `sky_auctions_archive_partition_scan_ranges_done`
   and `_partition_scan_found`, counters `_partition_scan_retries` and `_partition_scan_splits`; progress is logged every 256 ranges.
+- **Scan consistency:** at `LocalOne` (the default) a partition the answering replica lacks is never listed, so neither swept nor audited;
+  before the table is dropped the list has to come from a scan at `ALL`. The list and the scan progress record their consistency and are
+  not reused for another one, and the audit refuses such a list. At `ALL` the scan needs every replica: while a node is down a range is
+  retried like a timeout but not halved, the pass fails, and every 5 minutes the scan tries again at that range. Until the scan is done the
+  sweep waits and the audit does nothing; with a current list neither needs the scan.
+- **Partitions left out:** partitions outside the months and those with an empty tag are neither swept nor audited. The scan records them in
+  `auctions/v2/_meta/scylla_partitions_out_of_scope.msgpack.br` (`ScyllaOutOfScopePartitions`: tag, timekey and reason `empty_tag`,
+  `before_range` or `after_range`; exact counts, at most 500,000 listed) and in the gauge
+  `sky_auctions_archive_partitions_out_of_scope{reason}`. The object is saved every 64 ranges and is complete when `NextRange` equals
+  `RangeCount`. Check it before the table is dropped.
 - **Per tag-month:** phase-1 parts are read uncached (never rewritten). The Scylla partitions overlapping the month are paged
   (`LocalOne`, `PAGE_SIZE`, up to `PAGE_RETRIES` retries per page with 2/4/8 s backoff resuming from the same paging state), rows
   outside the month are skipped (End before 2019-06 counts as garbage), rows are deduped per auction uid (sold, then higher bid,
@@ -304,7 +317,10 @@ writes MariaDB** (its `DBConnection` is a read-only user): it writes R2 objects 
   markers; not the retired sky-auctions-redis). Keys: `auctions_archive:v2:{tag}:{yyyy-MM}` =
   `archived:{scyllaOnlyRows}:{newParts}:{iso}` | `empty:{iso}` | `overlap_only:{iso}`; `auctions_archive:v2:month:{yyyy-MM}` =
   iso when every tag of the month is done (the manifest gets `CompletedAt` first, also when no tag had new rows);
-  `auctions_archive:v2:sweep_complete` = iso when every month in scope is done. Tag-months and months with a marker are
+  `auctions_archive:v2:sweep_complete` = `{iso}|{oldest}..{newest}|{scan consistency}` when every month in scope is done. It only counts when
+  it covers the configured months at the configured consistency, so **widening the range needs no manual Redis `DEL`**. A marker with only
+  the time (older images) covers nothing: the months are walked once (one sentinel query each) and the marker is rewritten, also when an
+  old pod writes it again during a rolling update. Tag-months and months with a marker are
   skipped; lost markers are harmless (an imported tag/month is recognised by `scylla_at`, otherwise the work is redone).
 - **Hand-off and pipeline gate:** SkyIndexer's `ScyllaArchiveImportWorker` (every `ARCHIVE:IMPORT_POLL_MINUTES`, default 5)
   reads each manifest whose sentinel has no `scylla_at`, verifies each new part's SHA-256 against the manifest and the tag
@@ -330,10 +346,10 @@ writes MariaDB** (its `DBConnection` is a read-only user): it writes R2 objects 
   `sky_auctions_blob_*` (incl. `_blob_index_conflicts`). SkyIndexer: `sky_indexer_scylla_import_{tags, parts_verified,
   hash_mismatches, index_rows, bidder_rows, bids_without_bidder, months_completed, errors}`.
 - **Config** (`ARCHIVE:*`, defaults in `appsettings.json`): `ENABLED` (false), `START_DELAY_SECONDS`, `OLDEST_MONTH`,
-  `NEWEST_MONTH`, `PAGE_SIZE`, `PAGE_PAUSE_MS`, `PARTITION_PAUSE_MS`, `TAG_PAUSE_MS`, `MONTH_PAUSE_MS`, `IDLE_PAUSE_MINUTES`
+  `NEWEST_MONTH`, `SWEEP_NEWEST_MONTH` (empty = `NEWEST_MONTH`), `PAGE_SIZE`, `PAGE_PAUSE_MS`, `PARTITION_PAUSE_MS`, `TAG_PAUSE_MS`, `MONTH_PAUSE_MS`, `IDLE_PAUSE_MINUTES`
   (pause between passes once the sweep is complete or while phase 1 is behind), `IMPORT_WAIT_MINUTES` (default 5, pause
   between passes while waiting for SkyIndexer to import the previous month), `MAX_ROWS_PER_PART`, `MAX_PART` (at most 254: `archived_months.parts` is
-  a tinyint count), `PAGE_RETRIES`, `CIRCUIT_BREAKER_FAILURES`, `CIRCUIT_BREAKER_PAUSE_MINUTES`, `PARTITION_LIST_MAX_AGE_DAYS`, `PARTITION_SCAN_RANGES`,
+  a tinyint count), `PAGE_RETRIES`, `CIRCUIT_BREAKER_FAILURES`, `CIRCUIT_BREAKER_PAUSE_MINUTES`, `PARTITION_LIST_MAX_AGE_DAYS`, `PARTITION_SCAN_RANGES`, `SCAN_CONSISTENCY` (`LocalOne`),
   `CROSSCHECK_LOG_LIMIT`, `REDIS_HOST` (empty = `SETTINGS_REDIS_HOST`). Needs `S3:ENABLED=true`, `S3:BUCKET_NAME`,
   `DBConnection` (read-only is enough) and Redis.
 - **Redo a month** (e.g. 2019-11 swept before the `unknown` remap existed). SkyAuctions' MariaDB user is read-only, so the operator
@@ -394,10 +410,12 @@ What the endpoints read:
 | `GET /api/auction/{uuid}` (SkyApi) | MariaDB, archive v2, Scylla, old S3 blobs | same | same without Scylla, 404 when none has it |
 | `POST /export`, `GET /export/jobs/{email}`, abort (SkyApi) | archive v2, MariaDB, Scylla for archived months without `scylla_at` | same | same without Scylla; a job that needs a month without `scylla_at` fails with `archive_incomplete` instead of leaving rows out |
 | `GET /api/archive/v2/...` (SkyApi: `player/{id}/sells`) | archive v2 | same | same |
-| `GET /api/player/{uuid}/auctions`, recent part of `/api/player/archive/{uuid}/history` | Scylla | MariaDB (newest 1000 at most), then Scylla | MariaDB |
+| `GET /api/player/{uuid}/auctions`, recent part of `/api/player/archive/{uuid}/history` | Scylla | MariaDB (latest 1000 by end time at most), then Scylla | MariaDB |
 | `GET /api/prices/item/price/{tag}` | Scylla (fails since before the settings: the driver does not support the `\|\|` of its query) | MariaDB | MariaDB |
 | `GET /api/prices/item/price/{tag}/history`, `GET /api/auctions/tag/{tag}/recent/overview` | Scylla | like the exports | like the exports, `archive_incomplete` (400) |
 | `DELETE /api/restore/{uuid}`, `/import/migrate` | Scylla | 400 `scylla_auction_writes_disabled` | same |
+
+Before disabling writes, check the MariaDB seller query plan and latency for a high-volume seller. The SellerId index narrows the rows, but ordering by end time before limiting the page can require sorting all matches.
 
 **Kafka:** with writes off the consumer group `sky-auctions` keeps consuming and committing, because the bids, the metrics and the
 S3 mirror come from the same messages. Switching writes on again therefore continues with new auctions, without a replay or a

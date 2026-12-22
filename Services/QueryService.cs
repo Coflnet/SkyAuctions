@@ -26,6 +26,8 @@ public class QueryService
     private readonly IExportLive mariaDb;
     private readonly IExportArchive archive;
 
+    internal IExportLive ScyllaExportSource => scyllaService.TableOptions.ReadEnabled ? new ScyllaExportLive(this) : null;
+
     public QueryService(ScyllaService scyllaService, ILogger<QueryService> logger, FilterEngine filterService, IPlayerNameApi playerNameApi, IConfiguration config, S3AuctionStorage s3Storage = null, ShadowReadService shadowRead = null,
         IExportLive mariaDb = null, IExportArchive archive = null)
     {
@@ -88,7 +90,7 @@ public class QueryService
     private async IAsyncEnumerable<SaveAuction> GetFilteredFromMariaDb(string itemTag, Dictionary<string, string> filters, DateTime start, DateTime end, int amount)
     {
         var matches = CompileFilter(filters);
-        var source = new ExportRowSource(archive, mariaDb, new ScyllaExportLive(this));
+        var source = new ExportRowSource(archive, mariaDb, ScyllaExportSource);
         var returnCount = 0;
         await foreach (var auction in source.ReadSoldAsync(itemTag, start, end))
         {
@@ -161,13 +163,10 @@ public class QueryService
     /// <summary>
     /// Sold auctions of <paramref name="itemTag"/> in Scylla that ended in [<paramref name="from"/>, <paramref name="to"/>), newest time key first
     /// and newest first within a time key. Unfiltered and without the legacy S3 blobs: the export reads archived months from the archive v2.
-    /// With reads off this fails instead of leaving rows out: it is only read for archived months whose Scylla rows are not merged yet.
     /// </summary>
     internal virtual async IAsyncEnumerable<SaveAuction> GetSoldFromScylla(string itemTag, DateTime from, DateTime to,
         [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken ct = default)
     {
-        if (!scyllaService.TableOptions.ReadEnabled)
-            throw new CoflnetException("archive_incomplete", $"The auctions of {from:yyyy-MM} are not completely archived yet, please try a different time range");
         var table = scyllaService.AuctionsTable;
         var endKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, to);
         var startKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, from);

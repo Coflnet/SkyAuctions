@@ -145,7 +145,7 @@ public class ScyllaAuctionTableTests
             => this.scylla = scylla;
 
         internal override IAsyncEnumerable<SaveAuction> GetSoldFromScylla(string itemTag, DateTime from, DateTime to, CancellationToken ct = default)
-            => scylla.TableOptions.ReadEnabled ? Fake() : base.GetSoldFromScylla(itemTag, from, to, ct);
+            => Fake();
 
         private async IAsyncEnumerable<SaveAuction> Fake()
         {
@@ -277,6 +277,9 @@ public class ScyllaAuctionTableTests
             ["S3:BackfillScylla"] = "true",
             ["ARCHIVE:ENABLED"] = "true",
             ["ARCHIVE:AUDIT_ENABLED"] = "true",
+            ["ARCHIVE:NEWEST_MONTH"] = "2024-02",
+            ["ARCHIVE:SWEEP_NEWEST_MONTH"] = "2026-11",
+            ["ARCHIVE:SCAN_CONSISTENCY"] = "ALL",
             ["MARIADB_VERSION"] = "10.11.6",
             ["DB_CONNECTION"] = "Server=synthetic-only",
             ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = "http://127.0.0.1:4318",
@@ -482,7 +485,7 @@ public class ScyllaAuctionTableTests
         var scylla = new FakeScylla(write, read) { Rows = { Row(3, SepStart.AddDays(1)) } };
         var mariaDb = new FakeMariaDb();
         var query = new FakeQuery(scylla, mariaDb, archive);
-        var source = new ExportRowSource(archive, mariaDb, new ScyllaExportLive(query));
+        var source = new ExportRowSource(archive, mariaDb, query.ScyllaExportSource);
 
         if (read)
         {
@@ -492,6 +495,17 @@ public class ScyllaAuctionTableTests
         var error = Assert.ThrowsAsync<CoflnetException>(() => ToList(source.ReadSoldAsync(Tag, SepStart, SepStart.AddDays(9))));
         Assert.That(error.Slug, Is.EqualTo("archive_incomplete"));
         Assert.That(ExportService.UserFacingError(error), Does.Contain("2020-09"), "the message of the failed export job");
+    }
+
+    [Test]
+    public void LimitedQueryRejectsIncompleteMonthBeforeReturningArchiveRows()
+    {
+        var archive = ExportArchive(ArchiveOf(Row(1, SepStart.AddDays(3))), scyllaMerged: false);
+        var mariaDb = new FakeMariaDb();
+        var query = new FakeQuery(new FakeScylla(false, false), mariaDb, archive);
+
+        var error = Assert.ThrowsAsync<CoflnetException>(() => ToList(query.GetFiltered(Tag, null, SepStart, SepStart.AddDays(9), 1)));
+        Assert.That(error.Slug, Is.EqualTo("archive_incomplete"));
     }
 
     // ---------------------------------------------------------------- SkyApi: GET /api/archive/v2/player/{id}/sells
@@ -593,26 +607,26 @@ public class ScyllaAuctionTableTests
     // ---------------------------------------------------------------- MariaDB query
 
     [Test]
-    public void PlayerQueryIsOrderedByTheSellerIndexAndBounded()
+    public void PlayerQueryFiltersBySellerAndLimitsByEndTime()
     {
         var options = new DbContextOptionsBuilder<HypixelContext>().UseMySql("Server=synthetic-only", new MariaDbServerVersion("10.11.6")).Options;
         using var db = new HypixelContext(options);
 
         Assert.That(db.Model.FindEntityType(typeof(SaveAuction)).GetIndexes().Any(i => i.Properties[0].Name == nameof(SaveAuction.SellerId)), Is.True);
         var sql = MariaDbExportLive.PlayerQuery(db.Auctions, 5, DateTime.UtcNow, 50_000).ToQueryString();
-        Assert.That(sql, Does.Contain("`SellerId` =").And.Contain("ORDER BY `a`.`Id` DESC").And.Contain("LIMIT 1000"));
+        Assert.That(sql, Does.Contain("`SellerId` =").And.Contain("ORDER BY `a`.`End` DESC, `a`.`Id` DESC").And.Contain("LIMIT 1000"));
     }
 
     [Test]
     public void PlayerAuctionsEndBeforeTheRequestedTime()
     {
         var before = SepStart.AddDays(5);
-        var rows = new[] { Row(1, before.AddDays(-2)), Row(2, before.AddTicks(-1)), Row(3, before), Row(4, before.AddDays(1)), Row(5, before.AddDays(-1)) };
+        var rows = new[] { Row(1, before.AddTicks(-1)), Row(2, before.AddDays(-2)), Row(3, before), Row(4, before.AddDays(1)), Row(5, before.AddDays(-1)) };
         for (var i = 0; i < rows.Length; i++)
             (rows[i].Id, rows[i].SellerId) = (i + 1, i == 4 ? 6 : 5);
 
-        Assert.That(MariaDbExportLive.PlayerQuery(rows.AsQueryable(), 5, before, 10).Select(a => a.Id), Is.EqualTo(new[] { 2, 1 }));
-        Assert.That(MariaDbExportLive.PlayerQuery(rows.AsQueryable(), 5, before, 1).Select(a => a.Id), Is.EqualTo(new[] { 2 }));
+        Assert.That(MariaDbExportLive.PlayerQuery(rows.AsQueryable(), 5, before, 10).Select(a => a.Id), Is.EqualTo(new[] { 1, 2 }));
+        Assert.That(MariaDbExportLive.PlayerQuery(rows.AsQueryable(), 5, before, 1).Select(a => a.Id), Is.EqualTo(new[] { 1 }));
     }
 
     [Test]

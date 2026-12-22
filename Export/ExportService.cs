@@ -44,7 +44,6 @@ public class ExportService : BackgroundService
     private readonly S3StorageService s3;
     private readonly IExportArchive archive;
     private readonly IExportLive live;
-    private readonly IExportLive scylla;
     private readonly ILogger<ExportService> logger;
     private readonly ExportQueue pendingJobs = new();
     private readonly ConcurrentDictionary<Guid, ExportRequest> knownJobs = new();
@@ -76,7 +75,6 @@ public class ExportService : BackgroundService
         if (archive == null)
             logger.LogWarning("Archive v2 reader is not available: exports read every month from MariaDB");
         this.live = live;
-        scylla = new ScyllaExportLive(queryService);
 
         var configuredPart = config.GetValue<int?>("S3:ExportPartSizeBytes") ?? 16 * 1024 * 1024;
         partSize = Math.Max(MultipartUploadStream.MinPartSize, configuredPart);
@@ -252,7 +250,7 @@ public class ExportService : BackgroundService
         var key = ExportRetention.Key(request.JobId, DateTime.UtcNow);
         var fileName = ExportRetention.FileName(request.ItemTag, request.Start, request.End);
         var months = new MonthTally();
-        var source = new ExportRowSource(archive, live, scylla)
+        var source = new ExportRowSource(archive, live, queryService.ScyllaExportSource)
         {
             OnMonth = (_, from) =>
             {
