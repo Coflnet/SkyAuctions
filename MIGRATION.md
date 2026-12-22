@@ -415,11 +415,10 @@ Before writes go off:
   4 days ago, and drops a single auction it fails to process. Have an alert on the lag of the consumer groups `sky-indexer` and
   `sky-indexer-latest` in time (oldest unprocessed message) well below 4 days, for example 6 hours. `KafkaConsumerGroupStalled` only
   sees a group that commits nothing, not one that falls behind, and goes quiet after 24 hours.
-- `NbtData.data` in MariaDB is `varbinary(1000)`, Scylla keeps item bytes of any length. Check `SELECT @@GLOBAL.sql_mode` and
-  `SHOW COLUMNS FROM NbtData LIKE 'data'` on the primary. In strict mode longer bytes fail the whole batch and SkyIndexer repeats it until
-  its auctions are 4 days old; without strict mode they are cut to 1000 bytes and can not be parsed any more, also in the archive that is
-  built from MariaDB. Rows with `LENGTH(data) = 1000` among the newest ids show whether that happens (bound the query by `Id`). If it
-  does, widen the column before writes go off.
+- `NbtData.data` in MariaDB has a length limit, Scylla keeps item bytes of any length. On 2026-12-22 the production primary had
+  `varbinary(3000)` (the migrations and the model say 1000) and strict mode, in which longer bytes fail the whole batch instead of being
+  cut: SkyIndexer then repeats it until its auctions are 4 days old. Check `SELECT MAX(LENGTH(data)) FROM NbtData` over the newest ids
+  (bound the query by `Id`) and widen the column if the longest values come close to the limit.
 
 Before reads go off, all of:
 
