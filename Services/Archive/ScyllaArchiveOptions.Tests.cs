@@ -86,6 +86,15 @@ public class ScyllaArchiveOptionsTests
     }
 
     [Test]
+    public void ScanConsistency_IsParsed_AndAnUnknownLevelIsLogged()
+    {
+        Assert.That(ScyllaArchiveOptions.From(Config(("SCAN_CONSISTENCY", "ALL"))).ScanConsistency, Is.EqualTo(global::Cassandra.ConsistencyLevel.All));
+        var log = new ListLogger<ScyllaArchiveSweep>();
+        Assert.That(ScyllaArchiveOptions.ForSweep(Config(("SCAN_CONSISTENCY", "EVERY")), log).ScanConsistency, Is.EqualTo(global::Cassandra.ConsistencyLevel.LocalOne));
+        Assert.That(log.Entries.Single().message, Does.Contain("SCAN_CONSISTENCY=EVERY"));
+    }
+
+    [Test]
     public async Task ExportService_DoesNotWaitForScyllaRowsOfMonthsOnlyTheSweepRangeCovers()
     {
         const int month = 202410;

@@ -333,6 +333,12 @@ public class ScyllaArchiveAudit : BackgroundService
                 ArchiveMonths.Format(list.OldestMonth), ArchiveMonths.Format(list.NewestMonth), ArchiveMonths.Format(options.OldestMonth), ArchiveMonths.Format(options.NewestMonth));
             return 0;
         }
+        var scanConsistency = ScyllaArchiveOptions.ForSweep(config).ScanConsistency;
+        if (!list.IsScannedAt(scanConsistency))
+        {
+            logger.LogError("Scylla audit: the cached partition list was not scanned at {Consistency} (ARCHIVE:SCAN_CONSISTENCY) and may lack partitions; the sweep has to rescan first", scanConsistency);
+            return 0;
+        }
         var completed = 0;
         carry.Clear(); // partition results are only reused within one pass
         for (var month = options.OldestMonth; month <= options.NewestMonth; month = ArchiveMonths.Next(month))

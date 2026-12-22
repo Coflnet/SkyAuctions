@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Threading.Tasks;
+using Cassandra;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
 using StackExchange.Redis;
@@ -41,7 +42,7 @@ namespace Coflnet.Sky.Auctions.Archive
         public const string PartitionScanPrefix = Prefix + "partitions:";
         /// <summary>Set of the in-scope partitions found so far, <c>{tag}:{timekey}</c>.</summary>
         public const string PartitionScanFound = PartitionScanPrefix + "found";
-        /// <summary><c>{nextRange}/{rangeCount}/{oldestMonth}/{newestMonth}</c>; another range count or scope restarts the scan.</summary>
+        /// <summary><c>{nextRange}/{rangeCount}/{oldestMonth}/{newestMonth}/{consistency}</c>; another range count, scope or consistency restarts the scan.</summary>
         public const string PartitionScanNext = PartitionScanPrefix + "next_range";
 
         /// <summary>Set member of a partition.</summary>
@@ -59,18 +60,19 @@ namespace Coflnet.Sky.Auctions.Archive
         }
 
         /// <summary>Value of <see cref="PartitionScanNext"/>.</summary>
-        public static string ScanProgress(int nextRange, int rangeCount, int oldestMonth, int newestMonth)
-            => FormattableString.Invariant($"{nextRange}/{rangeCount}/{oldestMonth}/{newestMonth}");
+        public static string ScanProgress(int nextRange, int rangeCount, int oldestMonth, int newestMonth, ConsistencyLevel consistency)
+            => FormattableString.Invariant($"{nextRange}/{rangeCount}/{oldestMonth}/{newestMonth}/{consistency}");
 
-        /// <summary>The next range of a stored progress value if it belongs to the same range count and months, else 0 (restart).</summary>
-        public static int ResumeRange(string progress, int rangeCount, int oldestMonth, int newestMonth)
+        /// <summary>The next range of a stored progress value if it belongs to the same range count, months and consistency, else 0 (restart, also for progress saved without a consistency).</summary>
+        public static int ResumeRange(string progress, int rangeCount, int oldestMonth, int newestMonth, ConsistencyLevel consistency)
         {
             var parts = progress?.Split('/');
-            if (parts == null || parts.Length != 4
+            if (parts == null || parts.Length != 5
                 || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var next)
                 || parts[1] != rangeCount.ToString(CultureInfo.InvariantCulture)
                 || parts[2] != oldestMonth.ToString(CultureInfo.InvariantCulture)
                 || parts[3] != newestMonth.ToString(CultureInfo.InvariantCulture)
+                || parts[4] != consistency.ToString()
                 || next > rangeCount)
                 return 0;
             return next;

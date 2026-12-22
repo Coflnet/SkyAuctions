@@ -29,6 +29,11 @@ namespace Coflnet.Sky.Auctions.Archive
         [Key(2)] public int OldestMonth { get; set; }
         /// <summary><c>ARCHIVE:NEWEST_MONTH</c> the list was filtered with.</summary>
         [Key(3)] public int NewestMonth { get; set; }
+        /// <summary>Consistency level of the scan; null in lists written before it was recorded, those were scanned at LocalOne.</summary>
+        [Key(4)] public string Consistency { get; set; }
+
+        /// <summary>True if the list was scanned at this consistency level.</summary>
+        public bool IsScannedAt(ConsistencyLevel consistency) => (Consistency ?? nameof(ConsistencyLevel.LocalOne)) == consistency.ToString();
     }
 
     /// <summary>MariaDB state of a month: does the phase-1 sentinel exist, and when did SkyIndexer import the sweep's manifest (<c>scylla_at</c>).</summary>
@@ -659,7 +664,7 @@ namespace Coflnet.Sky.Auctions.Archive
             return result;
         }
 
-        /// <summary>The cached partition list, or a fresh scan (filtered to the configured months) when missing, stale or for other months.</summary>
+        /// <summary>The cached partition list, or a fresh scan (filtered to the configured months) when missing, stale, for other months or for another scan consistency.</summary>
         internal async Task<List<(string Tag, short TimeKey)>> GetPartitionsAsync(DateTime nowUtc, ScyllaArchiveOptions options, CancellationToken cancellationToken)
         {
             ScyllaPartitionList cached = null;
@@ -673,6 +678,7 @@ namespace Coflnet.Sky.Auctions.Archive
             }
             var fresh = cached != null
                 && cached.OldestMonth == options.OldestMonth && cached.NewestMonth == options.NewestMonth
+                && cached.IsScannedAt(options.ScanConsistency)
                 && cached.CreatedAt > nowUtc.AddDays(-options.PartitionListMaxAgeDays) && cached.CreatedAt <= nowUtc.AddDays(1)
                 && cached.Partitions != null;
             if (!fresh)
@@ -680,7 +686,7 @@ namespace Coflnet.Sky.Auctions.Archive
                 var found = await ScanPartitionsAsync(options, cancellationToken).ConfigureAwait(false);
                 var inScope = found.Where(p => !string.IsNullOrEmpty(p.Tag) && ScyllaArchiveRows.OverlapsMonths(p.Tag, p.TimeKey, options.OldestMonth, options.NewestMonth))
                     .Distinct().OrderBy(p => p.Tag, StringComparer.Ordinal).ThenBy(p => p.TimeKey).ToList();
-                cached = new ScyllaPartitionList { CreatedAt = nowUtc, Partitions = inScope, OldestMonth = options.OldestMonth, NewestMonth = options.NewestMonth };
+                cached = new ScyllaPartitionList { CreatedAt = nowUtc, Partitions = inScope, OldestMonth = options.OldestMonth, NewestMonth = options.NewestMonth, Consistency = options.ScanConsistency.ToString() };
                 logger.LogInformation("Scylla archive: partition scan complete, {InScope} partitions of weekly_auctions_2 overlap {Oldest}..{Newest}",
                     inScope.Count, ArchiveMonths.Format(options.OldestMonth), ArchiveMonths.Format(options.NewestMonth));
                 try
@@ -701,14 +707,14 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <summary>
         /// Every in-scope partition key of <c>weekly_auctions_2</c>, scanned as <c>PARTITION_SCAN_RANGES</c> token ranges (a single
         /// <c>SELECT DISTINCT</c> over the 925 GB table times out). Progress is kept in Redis (<see cref="ScyllaArchiveMarkerKeys.PartitionScanFound"/>,
-        /// <see cref="ScyllaArchiveMarkerKeys.PartitionScanNext"/>), so a restart continues with the next range; another range count
-        /// or month scope restarts the scan.
+        /// <see cref="ScyllaArchiveMarkerKeys.PartitionScanNext"/>), so a restart continues with the next range; another range count,
+        /// month scope or consistency restarts the scan.
         /// </summary>
         internal async Task<List<(string Tag, short TimeKey)>> ScanPartitionsAsync(ScyllaArchiveOptions options, CancellationToken cancellationToken)
         {
             var ranges = ScyllaTokenRange.Split(options.PartitionScanRanges);
             var progress = await markers.GetAsync(ScyllaArchiveMarkerKeys.PartitionScanNext).ConfigureAwait(false);
-            var next = ScyllaArchiveMarkerKeys.ResumeRange(progress, ranges.Count, options.OldestMonth, options.NewestMonth);
+            var next = ScyllaArchiveMarkerKeys.ResumeRange(progress, ranges.Count, options.OldestMonth, options.NewestMonth, options.ScanConsistency);
             var found = new HashSet<(string Tag, short TimeKey)>();
             if (next == 0)
             {
@@ -731,7 +737,7 @@ namespace Coflnet.Sky.Auctions.Archive
                 // found entries first, then the progress: a crash in between only re-reads this range
                 await markers.AddToSetAsync(ScyllaArchiveMarkerKeys.PartitionScanFound, added).ConfigureAwait(false);
                 await markers.SetAsync(ScyllaArchiveMarkerKeys.PartitionScanNext,
-                    ScyllaArchiveMarkerKeys.ScanProgress(i + 1, ranges.Count, options.OldestMonth, options.NewestMonth)).ConfigureAwait(false);
+                    ScyllaArchiveMarkerKeys.ScanProgress(i + 1, ranges.Count, options.OldestMonth, options.NewestMonth, options.ScanConsistency)).ConfigureAwait(false);
                 partitionScanRangesDone.Set(i + 1);
                 partitionScanFound.Set(found.Count);
                 if ((i + 1) % PartitionScanLogEvery == 0 || i + 1 == ranges.Count)
@@ -745,7 +751,8 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <summary>
         /// The in-scope partitions of one token range. Each page gets up to <c>PAGE_RETRIES</c> retries (2/4/8 s) on a Scylla timeout
         /// or unavailable error, resuming from its paging state; a range that still fails is halved and both halves are scanned,
-        /// down to <see cref="MaxRangeSplitDepth"/> halvings, after which the pass fails (the scan resumes with this range).
+        /// down to <see cref="MaxRangeSplitDepth"/> halvings, after which the pass fails (the scan resumes with this range). A range whose replicas are
+        /// unavailable is not halved: one of the halves would need the same replicas, so the pass fails at once and is retried until the node is back.
         /// </summary>
         private async Task<HashSet<(string Tag, short TimeKey)>> ScanTokenRangeAsync(ScyllaTokenRange range, ScyllaArchiveOptions options, int depth, CancellationToken cancellationToken)
         {
@@ -759,7 +766,7 @@ namespace Coflnet.Sky.Auctions.Archive
                 {
                     try
                     {
-                        page = await FetchPartitionKeyPageAsync(range, pagingState, PartitionScanPageSize, cancellationToken).ConfigureAwait(false);
+                        page = await FetchPartitionKeyPageAsync(range, pagingState, PartitionScanPageSize, options.ScanConsistency, cancellationToken).ConfigureAwait(false);
                         failure = null;
                         break;
                     }
@@ -774,6 +781,8 @@ namespace Coflnet.Sky.Auctions.Archive
                         await Delay(backoff, cancellationToken).ConfigureAwait(false);
                     }
                 }
+                if (failure is UnavailableException)
+                    throw new InvalidOperationException($"Partition scan of token range {range} at {options.ScanConsistency}: not enough replicas are up; the scan continues here once they are", failure);
                 if (failure != null)
                 {
                     if (depth >= MaxRangeSplitDepth || !range.CanSplit)
@@ -1270,9 +1279,9 @@ namespace Coflnet.Sky.Auctions.Archive
 
         /// <summary>
         /// One page of the partition keys in a token range (<c>SELECT DISTINCT tag, timekey ... WHERE token(tag, timekey) ... BYPASS CACHE</c>,
-        /// prepared, LocalOne, explicit paging) and the next paging state (null at the end of the range).
+        /// prepared, explicit paging) and the next paging state (null at the end of the range).
         /// </summary>
-        protected virtual async Task<(IReadOnlyList<(string Tag, short TimeKey)> Rows, byte[] Next)> FetchPartitionKeyPageAsync(ScyllaTokenRange range, byte[] pagingState, int pageSize, CancellationToken cancellationToken)
+        protected virtual async Task<(IReadOnlyList<(string Tag, short TimeKey)> Rows, byte[] Next)> FetchPartitionKeyPageAsync(ScyllaTokenRange range, byte[] pagingState, int pageSize, ConsistencyLevel consistency, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             PreparedStatement prepared;
@@ -1283,7 +1292,7 @@ namespace Coflnet.Sky.Auctions.Archive
             // token() bounds are CQL bigint: bind them as long
             var bound = prepared.Bind(range.Start, range.End);
             bound.SetPageSize(pageSize);
-            bound.SetConsistencyLevel(ConsistencyLevel.LocalOne);
+            bound.SetConsistencyLevel(consistency);
             bound.SetAutoPage(false);
             if (pagingState != null)
                 bound.SetPagingState(pagingState);

@@ -561,6 +561,20 @@ public class ScyllaArchiveAuditTests
     }
 
     [Test]
+    public async Task ListScannedAtAnotherConsistency_IsNotAudited()
+    {
+        var r = Maria(1, InSep(3));
+        ArchiveMaria(Hyperion, HyperionId, Sep, r);
+        AddScylla(Row(Raw(r)));
+        audit = Audit(("ARCHIVE:SCAN_CONSISTENCY", "ALL"));
+
+        Assert.That(await audit.Run(), Is.Zero);
+
+        Assert.That(audit.Fetches, Is.Empty);
+        Assert.That(audit.Log.Entries.Any(e => e.message.Contains("was not scanned at All")), Is.True);
+    }
+
+    [Test]
     public async Task PartitionHash_ChangesWhenARowOrItsWritetimeChanges()
     {
         var r = Maria(1, InSep(3));

@@ -1,4 +1,5 @@
 using System;
+using Cassandra;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -38,6 +39,11 @@ namespace Coflnet.Sky.Auctions.Archive
         public int PartitionListMaxAgeDays { get; init; } = 30;
         /// <summary>Token ranges the <c>SELECT DISTINCT tag, timekey</c> partition scan is split into (one full scan times out).</summary>
         public int PartitionScanRanges { get; init; } = 4096;
+        /// <summary>
+        /// Consistency level of the partition scan. At LocalOne a partition that only another replica has is never listed, swept or audited; at ALL
+        /// the scan (and with it the sweep) waits while a replica is down.
+        /// </summary>
+        public ConsistencyLevel ScanConsistency { get; init; } = ConsistencyLevel.LocalOne;
         /// <summary>Cross-check mismatches logged per tag-month (all are counted).</summary>
         public int CrosscheckLogLimit { get; init; } = 5;
         /// <summary>Redis of the progress markers; empty = <c>SETTINGS_REDIS_HOST</c> (see <see cref="ScyllaArchiveRedis.ResolveHost"/>).</summary>
@@ -54,6 +60,9 @@ namespace Coflnet.Sky.Auctions.Archive
         public static ScyllaArchiveOptions ForSweep(IConfiguration config, ILogger logger = null)
         {
             var options = From(config);
+            var scan = config["ARCHIVE:SCAN_CONSISTENCY"];
+            if (!string.IsNullOrWhiteSpace(scan) && !TryConsistency(scan, out _))
+                logger?.LogError("ARCHIVE:SCAN_CONSISTENCY={Value} is no consistency level; the partition scan uses {Consistency}", scan, options.ScanConsistency);
             var configured = config["ARCHIVE:SWEEP_NEWEST_MONTH"];
             if (string.IsNullOrWhiteSpace(configured))
                 return options;
@@ -63,6 +72,9 @@ namespace Coflnet.Sky.Auctions.Archive
                 configured, ArchiveMonths.Format(options.OldestMonth), ArchiveMonths.Format(options.NewestMonth));
             return options;
         }
+
+        private static bool TryConsistency(string value, out ConsistencyLevel consistency)
+            => Enum.TryParse(value, true, out consistency) && Enum.IsDefined(consistency);
 
         private static bool TryMonth(string value, out int month)
         {
@@ -103,6 +115,7 @@ namespace Coflnet.Sky.Auctions.Archive
                 CircuitBreakerPauseMinutes = Int(s["CIRCUIT_BREAKER_PAUSE_MINUTES"], d.CircuitBreakerPauseMinutes),
                 PartitionListMaxAgeDays = Int(s["PARTITION_LIST_MAX_AGE_DAYS"], d.PartitionListMaxAgeDays),
                 PartitionScanRanges = Math.Max(1, Int(s["PARTITION_SCAN_RANGES"], d.PartitionScanRanges)),
+                ScanConsistency = TryConsistency(s["SCAN_CONSISTENCY"], out var scan) ? scan : d.ScanConsistency,
                 CrosscheckLogLimit = Math.Max(0, Int(s["CROSSCHECK_LOG_LIMIT"], d.CrosscheckLogLimit)),
                 RedisHost = s["REDIS_HOST"] ?? d.RedisHost,
             };
