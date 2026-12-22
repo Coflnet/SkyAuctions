@@ -406,14 +406,44 @@ is visible in the price summary, the overview and the player auctions. To fill i
 to the time writes were switched off (as far back as the topic retains) and start it with writes on: inserting an auction again
 overwrites the same row.
 
+Before writes go off:
+
+- `sky_auctions_lookup_hits{tier="scylla"}` counts the uuid lookups only Scylla (or its old S3 blobs) could answer, without their age. The
+  log line `Scylla fallback found auction {Uuid} ending {End}` has it: count the lines whose `End` lies in the last weeks over several days.
+  Each one is an auction missing in MariaDB that will be a 404 for later auctions, so find out why before switching.
+- MariaDB becomes the only store of new auctions, and SkyIndexer can lose some: it skips a batch in which every auction ended more than
+  4 days ago, and drops a single auction it fails to process. Have an alert on the lag of the consumer groups `sky-indexer` and
+  `sky-indexer-latest` in time (oldest unprocessed message) well below 4 days, for example 6 hours. `KafkaConsumerGroupStalled` only
+  sees a group that commits nothing, not one that falls behind, and goes quiet after 24 hours.
+- `NbtData.data` in MariaDB is `varbinary(1000)`, Scylla keeps item bytes of any length. Check `SELECT @@GLOBAL.sql_mode` and
+  `SHOW COLUMNS FROM NbtData LIKE 'data'` on the primary. In strict mode longer bytes fail the whole batch and SkyIndexer repeats it until
+  its auctions are 4 days old; without strict mode they are cut to 1000 bytes and can not be parsed any more, also in the archive that is
+  built from MariaDB. Rows with `LENGTH(data) = 1000` among the newest ids show whether that happens (bound the query by `Id`). If it
+  does, widen the column before writes go off.
+
+Before reads go off, all of:
+
+- `ARCHIVE:SWEEP_NEWEST_MONTH` is at least the last month in the table (listings are stored with an end up to 14 days ahead, so
+  this can be the month after writes went off), and
+  `ARCHIVE:AUDIT_MONTHS` is empty or covers the same months. Use `SWEEP_NEWEST_MONTH`, not `NEWEST_MONTH`: the latter makes exports of the
+  added months depend on Scylla until they are imported.
+- Every month from `OLDEST_MONTH` to that month has `scylla_at` on its sentinel.
+- The audit of every one of these months started after all of them were imported and reports no `needs_merge`, `missing`, `bogus_end` or
+  unreadable rows that are not explained.
+- The partition list that sweep and audit used comes from a scan with `ARCHIVE:SCAN_CONSISTENCY=ALL`. At `LocalOne` a partition the
+  answering replica lacks is never seen, and neither swept nor audited.
+- `auctions/v2/_meta/scylla_partitions_out_of_scope.msgpack.br` is complete (`NextRange` = `RangeCount`) and its partitions are checked:
+  `after_range` must be empty, `before_range` and `empty_tag` are not in the archive and are lost with the table.
+
 Order:
 
 1. Deploy with the defaults.
 2. `SCYLLA_AUCTIONS__WRITE_ENABLED=false`. The startup log says `weekly_auctions_2 writes: False, reads: True`.
-3. Wait until every month of `ARCHIVE:OLDEST_MONTH..NEWEST_MONTH` has `scylla_at` on its sentinel and the audit has no open
-   findings, and until every later month in the table is in MariaDB or the archive.
+3. Wait until the last month in the table is over, archived by SkyIndexer, swept, imported and audited, and the list above holds.
 4. `SCYLLA_AUCTIONS__READ_ENABLED=false`. Keep the `ARCHIVE:*_MONTH` range configured, the exports use it.
    SkyIndexer deletes a month from MariaDB only once its sentinel has `scylla_at` (`REQUIRE_SCYLLA_IMPORT`). The sweep that leads
    to it no longer runs, so its retention stops at the first month without the marker until that gate is changed for the months
    after the sweep's range.
-5. Drop the table. Until then it holds personal data that erasures have to reach, which they do.
+5. Drop the table. Until then it holds personal data that erasures have to reach, which they do, except auctions in which an opted-out
+   player is only a coop member: no index finds them and they are scrubbed only when read, which stops with step 4. The `notCovered` text
+   of a privacy export says so. Keep the time between step 4 and the drop short.
