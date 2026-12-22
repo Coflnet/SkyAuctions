@@ -269,14 +269,17 @@ public class MariaDbExportLive : IMariaDbAuctions
         var sellerId = await db.Players.AsNoTracking().Where(p => p.UuId == uuid).Select(p => p.Id).FirstOrDefaultAsync();
         if (sellerId == 0)
             return new List<SaveAuction>();
-        var rows = await PlayerQuery(db, sellerId, before, amount).WithAuctionDetails().AsSplitQuery().ToListAsync();
-        return rows.Select(ToExportRow).Select(WithUtcTimes).OrderByDescending(a => a.End).ToList();
+        return ToPlayerRows(await PlayerQuery(db.Auctions, sellerId, before, amount).WithAuctionDetails().AsSplitQuery().ToListAsync());
     }
 
     /// <summary>Ordered by id like the player page of SkyApi: that is the order of the SellerId index, sorting by End would load every auction of the player.</summary>
-    internal static IQueryable<SaveAuction> PlayerQuery(HypixelContext db, int sellerId, DateTime before, int amount)
-        => db.Auctions.AsNoTracking().Where(a => a.SellerId == sellerId && a.End < before)
+    internal static IQueryable<SaveAuction> PlayerQuery(IQueryable<SaveAuction> auctions, int sellerId, DateTime before, int amount)
+        => auctions.AsNoTracking().Where(a => a.SellerId == sellerId && a.End < before)
             .OrderByDescending(a => a.Id).Take(Math.Min(amount, MaxPlayerAuctions));
+
+    /// <summary>Loaded rows as they are returned: opted-out players masked, times marked as UTC, newest first.</summary>
+    internal static List<SaveAuction> ToPlayerRows(IEnumerable<SaveAuction> rows)
+        => rows.Select(ToExportRow).Select(WithUtcTimes).OrderByDescending(a => a.End).ToList();
 
     /// <summary>MariaDB returns UTC times without a kind, which would be serialized without the Z that Scylla and archive rows have.</summary>
     private static SaveAuction WithUtcTimes(SaveAuction row)

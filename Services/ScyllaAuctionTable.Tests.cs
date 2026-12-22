@@ -599,8 +599,38 @@ public class ScyllaAuctionTableTests
         using var db = new HypixelContext(options);
 
         Assert.That(db.Model.FindEntityType(typeof(SaveAuction)).GetIndexes().Any(i => i.Properties[0].Name == nameof(SaveAuction.SellerId)), Is.True);
-        var sql = MariaDbExportLive.PlayerQuery(db, 5, DateTime.UtcNow, 50_000).ToQueryString();
+        var sql = MariaDbExportLive.PlayerQuery(db.Auctions, 5, DateTime.UtcNow, 50_000).ToQueryString();
         Assert.That(sql, Does.Contain("`SellerId` =").And.Contain("ORDER BY `a`.`Id` DESC").And.Contain("LIMIT 1000"));
+    }
+
+    [Test]
+    public void PlayerAuctionsEndBeforeTheRequestedTime()
+    {
+        var before = SepStart.AddDays(5);
+        var rows = new[] { Row(1, before.AddDays(-2)), Row(2, before.AddTicks(-1)), Row(3, before), Row(4, before.AddDays(1)), Row(5, before.AddDays(-1)) };
+        for (var i = 0; i < rows.Length; i++)
+            (rows[i].Id, rows[i].SellerId) = (i + 1, i == 4 ? 6 : 5);
+
+        Assert.That(MariaDbExportLive.PlayerQuery(rows.AsQueryable(), 5, before, 10).Select(a => a.Id), Is.EqualTo(new[] { 2, 1 }));
+        Assert.That(MariaDbExportLive.PlayerQuery(rows.AsQueryable(), 5, before, 1).Select(a => a.Id), Is.EqualTo(new[] { 2 }));
+    }
+
+    [Test]
+    public void PlayerAuctionsFromMariaDbAreMaskedAndSerializedAsUtcNewestFirst()
+    {
+        static DateTime AsLoaded(DateTime time) => DateTime.SpecifyKind(time, DateTimeKind.Unspecified);
+        var older = Row(1, AsLoaded(SepStart));
+        older.Bids[0].Bidder = PlayerOptOut.LegacyPlayerUuids[0];
+        var newer = Row(2, AsLoaded(SepStart.AddDays(1)));
+        newer.ItemCreatedAt = AsLoaded(newer.ItemCreatedAt);
+
+        var rows = MariaDbExportLive.ToPlayerRows(new[] { older, newer });
+
+        Assert.That(rows.Select(r => r.Uuid), Is.EqualTo(new[] { Uuid(2), Uuid(1) }));
+        Assert.That(rows.SelectMany(r => new[] { r.Start, r.End, r.ItemCreatedAt, r.Bids[0].Timestamp }).Select(t => t.Kind), Is.All.EqualTo(DateTimeKind.Utc));
+        Assert.That((rows[0].End, rows[0].Bids[0].Timestamp), Is.EqualTo((SepStart.AddDays(1), SepStart.AddDays(1).AddHours(-1))), "marked, not converted");
+        Assert.That(JsonConvert.SerializeObject(rows[0]), Does.Contain("2020-09-02T00:00:00Z"));
+        Assert.That(PlayerOptOut.IsAnonymousUuid(rows[1].Bids[0].Bidder), Is.True);
     }
 
     [Test]
