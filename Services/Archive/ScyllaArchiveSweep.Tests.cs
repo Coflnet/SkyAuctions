@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Cassandra;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
@@ -74,16 +75,22 @@ public class ScyllaArchiveSweepTests
         public readonly List<(ScyllaTokenRange range, int? state)> PartitionFetches = new();
         /// <summary>Ranges answered with a ReadTimeoutException.</summary>
         public Func<ScyllaTokenRange, bool> TimeoutRange;
+        /// <summary>Ranges answered with an UnavailableException (a replica is down).</summary>
+        public Func<ScyllaTokenRange, bool> UnavailableRange;
+        public readonly HashSet<ConsistencyLevel> ScanConsistencies = new();
         private readonly ScyllaTokenRange firstRange;
 
-        protected override Task<(IReadOnlyList<(string Tag, short TimeKey)> Rows, byte[] Next)> FetchPartitionKeyPageAsync(ScyllaTokenRange range, byte[] pagingState, int pageSize, CancellationToken cancellationToken)
+        protected override Task<(IReadOnlyList<(string Tag, short TimeKey)> Rows, byte[] Next)> FetchPartitionKeyPageAsync(ScyllaTokenRange range, byte[] pagingState, int pageSize, ConsistencyLevel consistency, CancellationToken cancellationToken)
         {
+            ScanConsistencies.Add(consistency);
             var index = pagingState == null ? 0 : BitConverter.ToInt32(pagingState);
             PartitionFetches.Add((range, pagingState == null ? null : index));
             if (range == firstRange && pagingState == null)
                 PartitionScans++;
             if (TimeoutRange?.Invoke(range) == true)
                 throw new global::Cassandra.ReadTimeoutException(global::Cassandra.ConsistencyLevel.LocalOne, 0, 1, false);
+            if (UnavailableRange?.Invoke(range) == true)
+                throw new global::Cassandra.UnavailableException(consistency, 3, 2);
             var inRange = PartitionList.Where(p => range.Contains(FakeToken(p))).OrderBy(FakeToken).ToList();
             IReadOnlyList<(string, short)> rows = inRange.Skip(index * FakePartitionPageSize).Take(FakePartitionPageSize).ToList();
             var next = (index + 1) * FakePartitionPageSize < inRange.Count ? BitConverter.GetBytes(index + 1) : null;
@@ -318,6 +325,61 @@ public class ScyllaArchiveSweepTests
         Assert.That(events, Is.Empty, "a finished sweep only reads the sweep_complete marker");
     }
 
+    [TestCase(null, false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z", false, Description = "written by an older image")]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202008..202009|LocalOne", true)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202007..202010|LocalOne", true)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202008..202008|LocalOne", false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202009..202009|LocalOne", false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|202008..202009|All", false)]
+    [TestCase("2026-12-01T00:00:00.0000000Z|x..y|LocalOne", false)]
+    public void SweepComplete_OnlyCountsForTheScopeItWasWrittenFor(string value, bool covers)
+        => Assert.That(ScyllaArchiveMarkerKeys.CoversSweep(value, Options()), Is.EqualTo(covers));
+
+    [Test]
+    public async Task WidenedRange_IsSweptWithoutDeletingSweepComplete_EvenWhenAnOldImageWritesItAgain()
+    {
+        const string oldFormat = "2026-12-01T00:00:00.0000000Z";
+        markers.Values[ScyllaArchiveMarkerKeys.SweepComplete] = oldFormat; // the narrower sweep (through August) is complete
+        Imported(Aug);
+        AddScylla(Scylla(1, InSep(3)));
+
+        Assert.That(await sweep.Run(), Is.Zero);
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Is.EqualTo(oldFormat), "kept, so an old pod next to this one stays idle");
+
+        Sentinel(Sep);
+        Assert.That(await sweep.Run(), Is.EqualTo(1));
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Does.EndWith("|202008..202009|LocalOne"));
+
+        markers.Values[ScyllaArchiveMarkerKeys.SweepComplete] = oldFormat; // old pod during the rolling update
+        Imported(Sep);
+        Assert.That(await sweep.Run(), Is.Zero);
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Does.EndWith("|202008..202009|LocalOne"));
+    }
+
+    [Test]
+    public async Task ImportedMonthsWithAListOfAnotherScope_AreScannedAgainBeforeTheSweepCountsAsComplete()
+    {
+        Imported(Aug);
+        Imported(Sep);
+        AddScylla(Scylla(1, InSep(3)));
+        await sweep.Run();
+        Assert.That(sweep.PartitionScans, Is.EqualTo(1));
+
+        var partitions = sweep.PartitionList.ToList();
+        sweep = Sweep(("ARCHIVE:SCAN_CONSISTENCY", "ALL"));
+        sweep.PartitionList.AddRange(partitions);
+        Imported(Aug);
+        Imported(Sep);
+        await sweep.Run();
+
+        Assert.That(sweep.PartitionScans, Is.EqualTo(1), "the audit needs a list scanned at ALL");
+        Assert.That((await store.ReadMetaAsync<ScyllaPartitionList>(ScyllaArchiveSweep.PartitionListKey)).Consistency, Is.EqualTo("All"));
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.SweepComplete], Does.EndWith("|All"));
+        await sweep.Run();
+        Assert.That(sweep.PartitionScans, Is.EqualTo(1));
+    }
+
     [Test]
     public async Task PipelineGate_TheNextMonthWaitsForTheImportOfThePreviousMonth()
     {
@@ -377,6 +439,7 @@ public class ScyllaArchiveSweepTests
 
         Assert.That(events, Is.EqualTo(new[]
         {
+            "meta:" + ScyllaOutOfScopePartitions.Key, "meta:" + ScyllaOutOfScopePartitions.Key, // start and end of the scan
             "meta:" + ScyllaArchiveSweep.PartitionListKey,
             $"read:{Hyperion}:{Sep}:0:uncached",          // phase-1 part, never rewritten
             $"write:{Hyperion}:{Sep}:1", $"read:{Hyperion}:{Sep}:1:uncached",
@@ -916,7 +979,7 @@ public class ScyllaArchiveSweepTests
         Assert.That(found.Distinct().Count(), Is.EqualTo(found.Count));
         Assert.That(sweep.PartitionFetches.Where(f => f.state == null).Select(f => f.range), Is.EqualTo(ranges), "each range once, in order");
         Assert.That(sweep.PartitionFetches.Any(f => f.state != null), Is.True, "pages beyond the first are fetched with their paging state");
-        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.PartitionScanNext], Is.EqualTo("8/8/202008/202009"));
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.PartitionScanNext], Is.EqualTo("8/8/202008/202009/LocalOne"));
         Assert.That(markers.Sets[ScyllaArchiveMarkerKeys.PartitionScanFound], Has.Count.EqualTo(expected.Count), "only in-scope entries are kept");
         Assert.That(sweep.Delays.Count(d => d == TimeSpan.FromMilliseconds(100)), Is.EqualTo(7), "PAGE_PAUSE_MS between ranges");
     }
@@ -947,7 +1010,7 @@ public class ScyllaArchiveSweepTests
         sweep.TimeoutRange = r => r.Contains(poison); // every half containing it times out as well
 
         Assert.ThrowsAsync<InvalidOperationException>(() => sweep.GetPartitionsAsync(Now, Options(), CancellationToken.None));
-        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.PartitionScanNext], Is.EqualTo($"{poisonRange}/8/202008/202009"));
+        Assert.That(markers.Values[ScyllaArchiveMarkerKeys.PartitionScanNext], Is.EqualTo($"{poisonRange}/8/202008/202009/LocalOne"));
         Assert.That(store.Objects.ContainsKey(AuctionBlobKeys.Meta(ScyllaArchiveSweep.PartitionListKey)), Is.False, "no cache before the last range");
         var halvings = sweep.PartitionFetches.Where(f => f.range.Contains(poison)).Select(f => f.range).Distinct().Count();
         Assert.That(halvings, Is.EqualTo(ScyllaArchiveSweep.MaxRangeSplitDepth + 1));
@@ -968,16 +1031,103 @@ public class ScyllaArchiveSweepTests
     public async Task ChangedRangeCountOrMonths_RestartTheScan()
     {
         var expected = ManyPartitions();
-        markers.Values[ScyllaArchiveMarkerKeys.PartitionScanNext] = "6/16/202008/202009";
+        markers.Values[ScyllaArchiveMarkerKeys.PartitionScanNext] = "6/16/202008/202009/LocalOne";
         markers.Sets[ScyllaArchiveMarkerKeys.PartitionScanFound] = new HashSet<string> { "STALE:1" };
 
         var found = await sweep.ScanPartitionsAsync(Options(), CancellationToken.None);
 
         Assert.That(found, Is.EquivalentTo(expected), "stale progress of 16 ranges is dropped");
         Assert.That(sweep.PartitionFetches.First().range, Is.EqualTo(ScyllaTokenRange.Split(8)[0]));
-        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange("6/8/202008/202009", 8, Aug, Sep), Is.EqualTo(6));
-        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange("6/8/202007/202009", 8, Aug, Sep), Is.Zero);
-        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange(null, 8, Aug, Sep), Is.Zero);
+        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange("6/8/202008/202009/All", 8, Aug, Sep, ConsistencyLevel.All), Is.EqualTo(6));
+        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange("6/8/202007/202009/All", 8, Aug, Sep, ConsistencyLevel.All), Is.Zero);
+        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange(null, 8, Aug, Sep, ConsistencyLevel.All), Is.Zero);
+        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange("6/8/202008/202009/LocalOne", 8, Aug, Sep, ConsistencyLevel.All), Is.Zero);
+        Assert.That(ScyllaArchiveMarkerKeys.ResumeRange("6/8/202008/202009", 8, Aug, Sep, ConsistencyLevel.LocalOne), Is.Zero, "saved before the consistency was recorded");
+    }
+
+    [Test]
+    public async Task ListScannedAtLocalOne_IsRescannedForAll()
+    {
+        sweep.PartitionList.Add((Hyperion, 87));
+        await sweep.GetPartitionsAsync(Now, Options(), CancellationToken.None);
+        sweep.ScanConsistencies.Clear();
+        var all = Options(("ARCHIVE:SCAN_CONSISTENCY", "ALL"));
+
+        await sweep.GetPartitionsAsync(Now, all, CancellationToken.None);
+        await sweep.GetPartitionsAsync(Now, all, CancellationToken.None);
+
+        Assert.That(sweep.PartitionScans, Is.EqualTo(2), "one per consistency, then cached");
+        Assert.That(sweep.ScanConsistencies, Is.EqualTo(new[] { ConsistencyLevel.All }));
+        var list = await store.ReadMetaAsync<ScyllaPartitionList>(ScyllaArchiveSweep.PartitionListKey);
+        Assert.That(list.Consistency, Is.EqualTo("All"));
+        Assert.That(new ScyllaPartitionList().IsScannedAt(ConsistencyLevel.All), Is.False, "a list without recorded consistency is a LocalOne list");
+    }
+
+    [Test]
+    public async Task ReplicaDown_FailsThePassWithoutHalving_AndTheScanContinuesThereLater()
+    {
+        var expected = ManyPartitions();
+        var ranges = ScyllaTokenRange.Split(8);
+        var all = Options(("ARCHIVE:SCAN_CONSISTENCY", "ALL"));
+        sweep.UnavailableRange = r => r == ranges[5];
+
+        Assert.ThrowsAsync<InvalidOperationException>(() => sweep.GetPartitionsAsync(Now, all, CancellationToken.None));
+
+        Assert.That(sweep.PartitionFetches.Count(f => f.range == ranges[5]), Is.EqualTo(4), "first attempt + PAGE_RETRIES");
+        Assert.That(sweep.PartitionFetches.All(f => ranges.Contains(f.range)), Is.True, "not halved");
+        sweep.UnavailableRange = null;
+        sweep.PartitionFetches.Clear();
+        Assert.That(await sweep.GetPartitionsAsync(Now, all, CancellationToken.None), Is.EquivalentTo(expected));
+        Assert.That(sweep.PartitionFetches.Where(f => f.state == null).Select(f => f.range), Is.EqualTo(ranges.Skip(5)));
+    }
+
+    private Task<ScyllaOutOfScopePartitions> OutOfScope() => store.ReadMetaAsync<ScyllaOutOfScopePartitions>(ScyllaOutOfScopePartitions.Key);
+
+    [Test]
+    public async Task OutOfScopePartitions_AreRecordedWithTheirReason_AndNotSwept()
+    {
+        sweep.PartitionList.AddRange(new (string, short)[] { (Hyperion, 87), (Hyperion, 3), (Hyperion, 400), ("ENCHANTED_BOOK", -5), ("", 87) });
+
+        var found = await sweep.ScanPartitionsAsync(Options(), CancellationToken.None);
+
+        Assert.That(found, Is.EqualTo(new (string, short)[] { (Hyperion, 87) }));
+        var recorded = await OutOfScope();
+        Assert.That(recorded.Partitions, Is.EquivalentTo(new (string, short, string)[]
+        {
+            (Hyperion, 3, "before_range"), (Hyperion, 400, "after_range"), ("ENCHANTED_BOOK", -5, "before_range"), ("", 87, "empty_tag"),
+        }));
+        Assert.That(recorded.Counts, Is.EquivalentTo(new Dictionary<string, long> { ["before_range"] = 2, ["after_range"] = 1, ["empty_tag"] = 1 }));
+        Assert.That((recorded.NextRange, recorded.RangeCount), Is.EqualTo((8, 8)), "complete");
+        Assert.That(log.Entries.Any(e => e.message.Contains("empty_tag=1, before_range=2, after_range=1")), Is.True);
+        Assert.That(markers.Sets.Values.SelectMany(s => s).Count(), Is.EqualTo(1), "nothing extra in Redis");
+    }
+
+    [Test]
+    public async Task OutOfScopePartitions_OfAnInterruptedScan_AreCompleteAndCountedOnceAfterTheResume()
+    {
+        var options = Options(("ARCHIVE:PARTITION_SCAN_RANGES", "128"));
+        var ranges = ScyllaTokenRange.Split(128);
+        for (short key = 1; key <= 300; key++)
+            sweep.PartitionList.Add(("TAG" + key, 3));
+        await store.WriteMetaAsync(ScyllaOutOfScopePartitions.Key, new ScyllaOutOfScopePartitions { OldestMonth = Aug, NewestMonth = Sep, Consistency = "LocalOne", RangeCount = 128, NextRange = 128, Counts = new() { ["empty_tag"] = 7 } });
+        using var killed = new CancellationTokenSource();
+        sweep.UnavailableRange = r =>
+        {
+            if (r == ranges[100])
+                killed.Cancel();
+            return false;
+        };
+        Assert.CatchAsync<OperationCanceledException>(() => sweep.ScanPartitionsAsync(options, killed.Token));
+        Assert.That((await OutOfScope()).NextRange, Is.EqualTo(64));
+
+        var restarted = Sweep();
+        restarted.PartitionList.AddRange(sweep.PartitionList);
+        await restarted.ScanPartitionsAsync(options, CancellationToken.None);
+
+        Assert.That(restarted.PartitionFetches.First().range, Is.EqualTo(ranges[64]), "continues at the last saved range");
+        var recorded = await OutOfScope();
+        Assert.That(recorded.Counts, Is.EquivalentTo(new Dictionary<string, long> { ["before_range"] = 300 }), "entries of the earlier scan are gone");
+        Assert.That(recorded.Partitions.Distinct().Count(), Is.EqualTo(300));
     }
 
     [Test]
@@ -1182,6 +1332,27 @@ public class ScyllaArchiveSweepTests
         Assert.That(Manifest(Aug).CompletedAt, Is.Null);
         Assert.That(log.Entries.Count(e => e.message.Contains("manifest and markers reset")), Is.EqualTo(1));
         Assert.That(markers.Values.ContainsKey(ScyllaArchiveMarkerKeys.Redo(Aug)), Is.True);
+    }
+
+    [Test]
+    public async Task SweepNewestMonth_IsSweptPastNewestMonth()
+    {
+        sweep = Sweep(("ARCHIVE:NEWEST_MONTH", "2020-08"), ("ARCHIVE:SWEEP_NEWEST_MONTH", "2020-09"));
+        AddScylla(Scylla(1, InSep(3)));
+        Imported(Aug);
+        Sentinel(Sep);
+
+        Assert.That(await sweep.Run(), Is.EqualTo(1));
+
+        Assert.That(Manifest(Sep).CompletedAt, Is.Not.Null);
+    }
+
+    [Test]
+    [CancelAfter(20_000)]
+    public async Task InvertedMonthRange_EndsThePass_InsteadOfLoopingForever(CancellationToken cancellationToken)
+    {
+        sweep = Sweep(("ARCHIVE:OLDEST_MONTH", "2020-08"), ("ARCHIVE:NEWEST_MONTH", "2020-06"));
+        Assert.That(await Task.Run(() => sweep.Run(), cancellationToken).WaitAsync(cancellationToken), Is.Zero);
     }
 
     [Test]

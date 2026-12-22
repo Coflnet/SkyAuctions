@@ -72,6 +72,8 @@ public class ScyllaArchiveMarkersTests
         var at = new DateTime(2026, 10, 23, 12, 0, 0, DateTimeKind.Utc);
         Assert.That(ScyllaArchiveMarkerKeys.Month(202009), Is.EqualTo("auctions_archive:v2:month:2020-09"));
         Assert.That(ScyllaArchiveMarkerKeys.SweepComplete, Is.EqualTo("auctions_archive:v2:sweep_complete"));
+        var scope = new ScyllaArchiveOptions { OldestMonth = 201907, NewestMonth = 202611, ScanConsistency = global::Cassandra.ConsistencyLevel.All };
+        Assert.That(ScyllaArchiveMarkerKeys.SweepCompleteValue(new DateTime(2026, 12, 22, 0, 0, 0, DateTimeKind.Utc), scope), Is.EqualTo("2026-12-22T00:00:00.0000000Z|201907..202611|All"));
         Assert.That(ScyllaArchiveMarkerKeys.Archived(12, 2, at), Is.EqualTo("archived:12:2:2026-10-23T12:00:00.0000000Z"));
         Assert.That(ScyllaArchiveMarkerKeys.Empty(at), Is.EqualTo("empty:2026-10-23T12:00:00.0000000Z"));
         Assert.That(ScyllaArchiveMarkerKeys.OverlapOnly(at), Is.EqualTo("overlap_only:2026-10-23T12:00:00.0000000Z"));

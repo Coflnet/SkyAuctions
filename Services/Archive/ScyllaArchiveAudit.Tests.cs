@@ -31,6 +31,8 @@ public class ScyllaArchiveAuditTests
         public readonly List<(string tag, short key, int page)> Fetches = new();
         public readonly List<TimeSpan> Delays = new();
         public readonly HashSet<int> Imported = new() { Aug, Sep, Oct };
+        /// <summary>Import times other than long before <see cref="Now"/>.</summary>
+        public readonly Dictionary<int, DateTime> ImportedAt = new();
         public ConsistencyLevel LastConsistency;
         public int FailPartitionsAfter = int.MaxValue;
         public readonly HashSet<(string tag, short key)> Unreadable = new();
@@ -73,9 +75,16 @@ public class ScyllaArchiveAuditTests
         protected override Task<IReadOnlyList<ScyllaAuditRow>> FetchRowsByUidAsync(long uid, ConsistencyLevel consistency, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<ScyllaAuditRow>>(ByUid.TryGetValue(uid, out var rows) ? rows : new List<ScyllaAuditRow>());
 
-        protected override Task<bool> IsMonthImportedAsync(int month, CancellationToken cancellationToken) => Task.FromResult(Imported.Contains(month));
+        protected override Task<DateTime?> MonthImportedAtAsync(int month, CancellationToken cancellationToken)
+            => Task.FromResult<DateTime?>(!Imported.Contains(month) ? null : ImportedAt.TryGetValue(month, out var at) ? at : Now.AddDays(-30));
 
         protected override int NextInt(int max) => 0;
+
+        /// <summary>Time that passes with every look at the clock.</summary>
+        public TimeSpan ClockStep;
+        private DateTime clock = Now;
+
+        protected override DateTime UtcNow() => clock += ClockStep;
 
         protected override Task Delay(TimeSpan delay, CancellationToken cancellationToken)
         {
@@ -85,7 +94,9 @@ public class ScyllaArchiveAuditTests
             return Task.CompletedTask;
         }
 
-        public Task<int> Run() => RunOnceAsync(Now, CancellationToken.None);
+        public Task<int> Run() => RunAt(Now);
+
+        public Task<int> RunAt(DateTime passStart) => RunOnceAsync(passStart, CancellationToken.None);
     }
 
     private class SimulatedCrash : Exception
@@ -452,6 +463,80 @@ public class ScyllaArchiveAuditTests
         => rows.Select(r => new KeyValuePair<(string, short), List<List<ScyllaAuditRow>>>((r.Tag, ScyllaService.GetWeekOrDaysSinceStart(r.Tag, r.End)), new List<List<ScyllaAuditRow>> { new() { Row(Raw(r)) } }));
 
     [Test]
+    public async Task Checkpoint_IsWrittenByTime_SoSlowPartitionsSurviveAFailedPass()
+    {
+        var rows = Enumerable.Range(1, 5).Select(i => Maria(i, InSep(i + 2), tag: $"TAG{i}")).ToList();
+        foreach (var r in rows)
+        {
+            locations.Tags[(ushort)(10 + r.UId)] = r.Tag;
+            ArchiveMaria(r.Tag, (ushort)(10 + r.UId), Sep, r);
+        }
+        AddScylla(rows.Select(r => Row(Raw(r))).ToArray());
+        audit.ClockStep = ScyllaArchiveAudit.CheckpointInterval;
+        audit.FailPartitionsAfter = 3; // crash while reading the 4th partition, long before AUDIT_CHECKPOINT_PARTITIONS (200)
+        audit.CrashOnBackoff = true;
+
+        Assert.That(async () => await audit.Run(), Throws.TypeOf<SimulatedCrash>());
+
+        Assert.That(Result(Sep)?.NextPartition, Is.EqualTo(3));
+    }
+
+    /// <summary>One <c>unknown</c> partition whose consecutive rows are archived under different tags, more tags than the block cache holds.</summary>
+    private void AddScatteredUnknownPartition(int tags, int rowsPerTag)
+    {
+        var stored = new List<ScyllaAuditRow>();
+        for (var tag = 0; tag < tags; tag++)
+        {
+            var name = $"TAG{tag}";
+            var id = (ushort)(100 + tag);
+            locations.Tags[id] = name;
+            var rows = Enumerable.Range(0, rowsPerTag).Select(i => Maria(1 + tag + i * tags, InSep(3).AddSeconds(tag + i * tags), tag: name)).ToArray();
+            ArchiveMaria(name, id, Sep, rows);
+            stored.AddRange(rows.Select(r => Row(Raw(r))));
+        }
+        foreach (var item in stored)
+        {
+            item.Row.Tag = "unknown";
+            item.Row.TimeKey = ScyllaService.GetWeekOrDaysSinceStart("unknown", item.Row.End);
+        }
+        AddScylla(stored.OrderBy(r => r.Row.End).ToArray());
+    }
+
+    [Test]
+    public async Task ScatteredPartition_LoadsEachBlockOnce_InsteadOfOncePerRow()
+    {
+        var tags = ScyllaArchiveAudit.BlockCacheSize + 4;
+        AddScatteredUnknownPartition(tags, rowsPerTag: 3);
+
+        await audit.Run();
+
+        var result = Result(Sep);
+        Assert.That(Count(result, AuditClass.Equal), Is.EqualTo(tags * 3), "every row is still compared");
+        Assert.That(events.Count(e => e.StartsWith("read:TAG") && e.EndsWith(":uncached")), Is.EqualTo(tags));
+        Assert.That(result.Samples[AuditClass.Equal].Select(s => s.End), Is.Ordered, "recorded in row order, not in block order");
+    }
+
+    [Test]
+    public async Task ScatteredPartition_ResultDoesNotDependOnTheWindowSize()
+    {
+        AddScatteredUnknownPartition(tags: 5, rowsPerTag: 3);
+        await audit.Run();
+        var whole = Result(Sep);
+        store.Objects.Remove(AuctionBlobKeys.Meta(ScyllaArchiveAudit.ResultKey(Sep)));
+
+        var small = new TestableAudit(store, markers, locations, ArchiveTestConfig.Build(("ARCHIVE:AUDIT_SAMPLE_READBACK", "0"))) { WindowRows = 4 };
+        foreach (var kv in audit.Pages) small.Pages[kv.Key] = kv.Value;
+        await small.Run();
+
+        var windowed = Result(Sep);
+        Assert.That(windowed.ClassCounts, Is.EquivalentTo(whole.ClassCounts));
+        Assert.That(windowed.Partitions.Single().Rows, Is.EqualTo(15));
+        Assert.That(windowed.Partitions.Single().Sha256, Is.EqualTo(whole.Partitions.Single().Sha256));
+        Assert.That(windowed.SampleCandidates, Is.EqualTo(whole.SampleCandidates));
+        Assert.That(windowed.Samples[AuditClass.Equal].Select(s => s.Uid), Is.EqualTo(whole.Samples[AuditClass.Equal].Select(s => s.Uid)));
+    }
+
+    [Test]
     public async Task PartitionsAreThrottled_ByPartitionsPerMinute()
     {
         var r = Maria(1, InSep(3));
@@ -478,6 +563,107 @@ public class ScyllaArchiveAuditTests
 
         store.Objects.Remove(AuctionBlobKeys.Meta(ScyllaArchiveSweep.PartitionListKey));
         Assert.That(await audit.Run(), Is.Zero);
+    }
+
+    /// <summary>One HYPERION partition 2020-09-30 .. 2020-10-06 with a row in each month; only the September row is archived.</summary>
+    private SaveAuction SpanningPartitionWithoutOctoberInR2(params (string, string)[] config)
+    {
+        audit = Audit(config);
+        var sepRow = Maria(1, new DateTime(2020, 9, 30, 12, 0, 0, DateTimeKind.Utc));
+        var octRow = Maria(2, new DateTime(2020, 10, 2, 12, 0, 0, DateTimeKind.Utc));
+        ArchiveMaria(Hyperion, HyperionId, Sep, sepRow);
+        AddScylla(Row(Raw(sepRow)), Row(Raw(octRow)));
+        audit.Imported.Remove(Oct);
+        return octRow;
+    }
+
+    private void ImportOctober(DateTime at)
+    {
+        audit.Imported.Add(Oct);
+        audit.ImportedAt[Oct] = at;
+    }
+
+    private static readonly (string, string)[] SepToOct = { ("ARCHIVE:OLDEST_MONTH", "2020-09"), ("ARCHIVE:NEWEST_MONTH", "2020-10") };
+
+    [Test]
+    public async Task MonthWithASpanningPartition_WaitsForTheImportOfTheNextMonth_InsteadOfReportingItsRowsMissing()
+    {
+        var octRow = SpanningPartitionWithoutOctoberInR2(SepToOct);
+
+        Assert.That(await audit.Run(), Is.Zero);
+        Assert.That(Result(Sep), Is.Null, "no verdict before October is imported");
+        Assert.That(audit.Fetches, Is.Empty);
+
+        ArchiveMaria(Hyperion, HyperionId, Oct, octRow);
+        ImportOctober(Now.AddHours(1));
+        Assert.That(await audit.Run(), Is.Zero, "imported after the pass started: the next pass");
+        Assert.That(await audit.RunAt(Now.AddHours(2)), Is.EqualTo(2));
+        foreach (var month in new[] { Sep, Oct })
+            Assert.That(Result(month).ClassCounts, Is.EquivalentTo(new Dictionary<string, long> { [AuditClass.Equal] = 2 }));
+    }
+
+    [Test]
+    public async Task SpanningPartition_RowThatNeverReachedR2_StaysMissingInBothMonths()
+    {
+        SpanningPartitionWithoutOctoberInR2(SepToOct);
+        ImportOctober(Now.AddHours(-1)); // imported, but the row is not in R2
+
+        Assert.That(await audit.Run(), Is.EqualTo(2));
+        Assert.That(await audit.RunAt(Now.AddDays(1)), Is.Zero);
+
+        foreach (var month in new[] { Sep, Oct })
+            Assert.That(Count(Result(month), AuditClass.Missing), Is.EqualTo(1), $"in {month}");
+    }
+
+    [Test]
+    public async Task NewestMonth_IsAuditedWithoutTheMonthBeyondTheSweepRange_AndAgainOnceThatIsImported()
+    {
+        var octRow = SpanningPartitionWithoutOctoberInR2(); // sweep range August..September
+
+        Assert.That(await audit.Run(), Is.EqualTo(2));
+        Assert.That(Count(Result(Sep), AuditClass.Missing), Is.EqualTo(1), "October's row is not archived yet");
+        Assert.That(audit.Log.Entries.Any(e => e.message.Contains("shares partitions with 2020-10")), Is.True);
+        Assert.That(await audit.RunAt(Now.AddHours(1)), Is.Zero, "kept until October is imported");
+
+        ArchiveMaria(Hyperion, HyperionId, Oct, octRow);
+        ImportOctober(Now.AddHours(2));
+        Assert.That(await audit.RunAt(Now.AddHours(3)), Is.EqualTo(1));
+        Assert.That(Result(Sep).ClassCounts, Is.EquivalentTo(new Dictionary<string, long> { [AuditClass.Equal] = 2 }));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ResultOrCheckpointFromBeforeAnImport_StartsOver_AndWaitsWhileTheNextMonthIsMissing(bool complete)
+    {
+        var octRow = SpanningPartitionWithoutOctoberInR2(SepToOct);
+        // what the audit wrote before it waited for the neighbouring months
+        var partitions = partitionList.Select(p => (p.Tag, p.Key)).ToList();
+        await store.WriteMetaAsync(ScyllaArchiveAudit.ResultKey(Sep), new ScyllaAuditMonth
+        {
+            Month = Sep, Consistency = "All", AuditedAt = Now, CompletedAt = complete ? Now : null, TotalPartitions = 1, NextPartition = 1,
+            PartitionListSha256 = ScyllaArchiveAudit.PartitionListHash(partitions), ClassCounts = new() { [AuditClass.Equal] = 1, [AuditClass.Missing] = 1 },
+        });
+        Assert.That(await audit.RunAt(Now.AddHours(1)), Is.Zero);
+
+        ArchiveMaria(Hyperion, HyperionId, Oct, octRow);
+        ImportOctober(Now.AddHours(2));
+        Assert.That(await audit.RunAt(Now.AddHours(3)), Is.EqualTo(2));
+
+        Assert.That(Result(Sep).ClassCounts, Is.EquivalentTo(new Dictionary<string, long> { [AuditClass.Equal] = 2 }));
+    }
+
+    [Test]
+    public async Task ListScannedAtAnotherConsistency_IsNotAudited()
+    {
+        var r = Maria(1, InSep(3));
+        ArchiveMaria(Hyperion, HyperionId, Sep, r);
+        AddScylla(Row(Raw(r)));
+        audit = Audit(("ARCHIVE:SCAN_CONSISTENCY", "ALL"));
+
+        Assert.That(await audit.Run(), Is.Zero);
+
+        Assert.That(audit.Fetches, Is.Empty);
+        Assert.That(audit.Log.Entries.Any(e => e.message.Contains("was not scanned at All")), Is.True);
     }
 
     [Test]
