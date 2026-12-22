@@ -183,4 +183,13 @@ public class PlayerPrivacyTableTests
         Assert.ThrowsAsync<ServerErrorException>(async () => await scylla.Service(false, false).Erase(Player, await scylla.Service(false, false).Export(Player)));
         Assert.That(scylla.Reached("DELETE"), Is.False, "the bids are what finds the auctions on the next try");
     }
+
+    [TestCaseSource(nameof(Combinations))]
+    public async Task TheExportSaysWhetherCoopAuctionsAreScrubbedOnRead(bool write, bool read)
+    {
+        var note = (await new FakeScylla().Service(write, read).Export(Player)).NotCovered;
+
+        Assert.That(note, read ? Does.Contain("scrubbed lazily at read time. S3") : Does.Contain("NOT scrubbed").And.Contain("until the table is dropped"));
+        Assert.That(note, Does.Contain("S3 auction archive blobs").And.Contain("ArchiveV2"));
+    }
 }

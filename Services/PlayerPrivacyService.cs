@@ -102,6 +102,8 @@ public interface IPlayerPrivacyStore
     /// <summary>Rewrites only the identity columns of the row</summary>
     Task UpdateAuctionIdentity(ScyllaAuction row, CancellationToken ct);
     Task DeleteBids(Guid player, CancellationToken ct);
+    /// <summary>Whether auctions of opted-out players that an erase can not find are still scrubbed when they are read</summary>
+    bool ScrubsOnRead => true;
     /// <summary>Participation entries per year, empty when S3 is not enabled</summary>
     Task<Dictionary<int, List<PlayerParticipationEntry>>> GetS3Participation(Guid player, CancellationToken ct);
     /// <summary>Deletes all player index objects, returns how many</summary>
@@ -120,8 +122,12 @@ public interface IPlayerPrivacyStore
 /// </summary>
 public class PlayerPrivacyService
 {
-    public const string NotCoveredNote = "Auctions where the player is only a coop member are not included because finding them would need a full table scan; "
-        + "coop-only auctions are scrubbed lazily at read time. S3 auction archive blobs are scrubbed lazily the next time they are read or written. "
+    /// <summary>What an export and erase leave out, depending on <see cref="IPlayerPrivacyStore.ScrubsOnRead"/></summary>
+    internal static string NotCoveredNote(bool scrubsOnRead) => "Auctions where the player is only a coop member are not included because finding them would need a full table scan; "
+        + (scrubsOnRead
+            ? "coop-only auctions are scrubbed lazily at read time. "
+            : "they are NOT scrubbed either, because the service no longer reads weekly_auctions_2: they keep naming the player until the table is dropped. ")
+        + "S3 auction archive blobs are scrubbed lazily the next time they are read or written. "
         + "ArchiveV2 lists the player's entries in the R2 archive v2 for information only: this erase does not change them (SkyIndexer 'privacy erase' anonymises the archive blocks).";
 
     /// <summary>Maximum number of per auction queries in flight at once</summary>
@@ -157,6 +163,7 @@ public class PlayerPrivacyService
         var (archiveEntries, archiveTruncated, archiveReason) = await store.GetArchiveV2Participation(player, ct);
         Log("Privacy export {Player}: {Count} archive v2 entries (truncated: {Truncated}) in {Elapsed}ms", player, archiveEntries.Count, archiveTruncated, sw.ElapsedMilliseconds);
         Log("Privacy export {Player} done: {Auctions} auctions in {Elapsed}ms", player, rows.Count, total.ElapsedMilliseconds);
+        var notCovered = NotCoveredNote(store.ScrubsOnRead);
         return new PlayerExport
         {
             PlayerUuid = player.ToString("N"),
@@ -165,7 +172,7 @@ public class PlayerPrivacyService
             Auctions = rows.Values.Select(ToExported).ToList(),
             S3ParticipationYears = s3.Keys.OrderBy(y => y).ToList(),
             S3Participation = s3,
-            NotCovered = archiveReason == null ? NotCoveredNote : NotCoveredNote + " ArchiveV2 is INCOMPLETE: " + archiveReason + ".",
+            NotCovered = archiveReason == null ? notCovered : notCovered + " ArchiveV2 is INCOMPLETE: " + archiveReason + ".",
             ArchiveV2 = archiveEntries,
             ArchiveV2Truncated = archiveTruncated
         };

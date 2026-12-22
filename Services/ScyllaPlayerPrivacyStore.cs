@@ -48,6 +48,9 @@ public class ScyllaPlayerPrivacyStore : IPlayerPrivacyStore
         return (await scylla.GetBidsTableInstance().Where(b => b.BidderUuid == player).ExecuteAsync()).ToList();
     }
 
+    /// <inheritdoc/>
+    public bool ScrubsOnRead => scylla.TableOptions.ReadEnabled;
+
     private Task<bool> auctionsTableExists;
 
     /// <summary>Checked once per request: rows have to be erased for as long as the table exists, afterwards there are none</summary>
