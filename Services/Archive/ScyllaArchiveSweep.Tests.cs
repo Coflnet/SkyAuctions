@@ -384,6 +384,7 @@ public class ScyllaArchiveSweepTests
 
         Assert.That(events, Is.EqualTo(new[]
         {
+            "meta:" + ScyllaOutOfScopePartitions.Key, "meta:" + ScyllaOutOfScopePartitions.Key, // start and end of the scan
             "meta:" + ScyllaArchiveSweep.PartitionListKey,
             $"read:{Hyperion}:{Sep}:0:uncached",          // phase-1 part, never rewritten
             $"write:{Hyperion}:{Sep}:1", $"read:{Hyperion}:{Sep}:1:uncached",
@@ -1023,6 +1024,55 @@ public class ScyllaArchiveSweepTests
         sweep.PartitionFetches.Clear();
         Assert.That(await sweep.GetPartitionsAsync(Now, all, CancellationToken.None), Is.EquivalentTo(expected));
         Assert.That(sweep.PartitionFetches.Where(f => f.state == null).Select(f => f.range), Is.EqualTo(ranges.Skip(5)));
+    }
+
+    private Task<ScyllaOutOfScopePartitions> OutOfScope() => store.ReadMetaAsync<ScyllaOutOfScopePartitions>(ScyllaOutOfScopePartitions.Key);
+
+    [Test]
+    public async Task OutOfScopePartitions_AreRecordedWithTheirReason_AndNotSwept()
+    {
+        sweep.PartitionList.AddRange(new (string, short)[] { (Hyperion, 87), (Hyperion, 3), (Hyperion, 400), ("ENCHANTED_BOOK", -5), ("", 87) });
+
+        var found = await sweep.ScanPartitionsAsync(Options(), CancellationToken.None);
+
+        Assert.That(found, Is.EqualTo(new (string, short)[] { (Hyperion, 87) }));
+        var recorded = await OutOfScope();
+        Assert.That(recorded.Partitions, Is.EquivalentTo(new (string, short, string)[]
+        {
+            (Hyperion, 3, "before_range"), (Hyperion, 400, "after_range"), ("ENCHANTED_BOOK", -5, "before_range"), ("", 87, "empty_tag"),
+        }));
+        Assert.That(recorded.Counts, Is.EquivalentTo(new Dictionary<string, long> { ["before_range"] = 2, ["after_range"] = 1, ["empty_tag"] = 1 }));
+        Assert.That((recorded.NextRange, recorded.RangeCount), Is.EqualTo((8, 8)), "complete");
+        Assert.That(log.Entries.Any(e => e.message.Contains("empty_tag=1, before_range=2, after_range=1")), Is.True);
+        Assert.That(markers.Sets.Values.SelectMany(s => s).Count(), Is.EqualTo(1), "nothing extra in Redis");
+    }
+
+    [Test]
+    public async Task OutOfScopePartitions_OfAnInterruptedScan_AreCompleteAndCountedOnceAfterTheResume()
+    {
+        var options = Options(("ARCHIVE:PARTITION_SCAN_RANGES", "128"));
+        var ranges = ScyllaTokenRange.Split(128);
+        for (short key = 1; key <= 300; key++)
+            sweep.PartitionList.Add(("TAG" + key, 3));
+        await store.WriteMetaAsync(ScyllaOutOfScopePartitions.Key, new ScyllaOutOfScopePartitions { OldestMonth = Aug, NewestMonth = Sep, Consistency = "LocalOne", RangeCount = 128, NextRange = 128, Counts = new() { ["empty_tag"] = 7 } });
+        using var killed = new CancellationTokenSource();
+        sweep.UnavailableRange = r =>
+        {
+            if (r == ranges[100])
+                killed.Cancel();
+            return false;
+        };
+        Assert.CatchAsync<OperationCanceledException>(() => sweep.ScanPartitionsAsync(options, killed.Token));
+        Assert.That((await OutOfScope()).NextRange, Is.EqualTo(64));
+
+        var restarted = Sweep();
+        restarted.PartitionList.AddRange(sweep.PartitionList);
+        await restarted.ScanPartitionsAsync(options, CancellationToken.None);
+
+        Assert.That(restarted.PartitionFetches.First().range, Is.EqualTo(ranges[64]), "continues at the last saved range");
+        var recorded = await OutOfScope();
+        Assert.That(recorded.Counts, Is.EquivalentTo(new Dictionary<string, long> { ["before_range"] = 300 }), "entries of the earlier scan are gone");
+        Assert.That(recorded.Partitions.Distinct().Count(), Is.EqualTo(300));
     }
 
     [Test]
