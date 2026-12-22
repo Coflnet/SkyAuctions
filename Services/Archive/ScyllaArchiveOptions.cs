@@ -17,7 +17,7 @@ namespace Coflnet.Sky.Auctions.Archive
         public int StartDelaySeconds { get; init; } = 600;
         /// <summary>Oldest month swept (SkyBlock auctions start in 2019-06; Scylla holds rows from 2019-07).</summary>
         public int OldestMonth { get; init; } = 201907;
-        /// <summary>Newest month swept; the sweep never goes past it.</summary>
+        /// <summary>Newest month swept, unless <see cref="ForSweep"/> extends it; the sweep never goes past it.</summary>
         public int NewestMonth { get; init; } = 202103;
         public int PageSize { get; init; } = 500;
         public int PagePauseMs { get; init; } = 100;
@@ -44,6 +44,16 @@ namespace Coflnet.Sky.Auctions.Archive
 
         /// <summary>The part limit that is actually enforced.</summary>
         public int EffectiveMaxPart => Math.Clamp(MaxPart, 0, HighestStorablePart);
+
+        /// <summary>
+        /// The options of the sweep and the audit: <c>ARCHIVE:SWEEP_NEWEST_MONTH</c> (when set) replaces <see cref="NewestMonth"/>. <c>NEWEST_MONTH</c> alone also
+        /// decides for which months an export reads Scylla next to the archive, so the sweep can go further without making exports depend on Scylla.
+        /// </summary>
+        public static ScyllaArchiveOptions ForSweep(IConfiguration config)
+        {
+            var options = From(config);
+            return options with { NewestMonth = Month(config["ARCHIVE:SWEEP_NEWEST_MONTH"], options.NewestMonth) };
+        }
 
         /// <summary>Read <c>ARCHIVE:*</c>; missing or invalid values fall back to the defaults.</summary>
         public static ScyllaArchiveOptions From(IConfiguration config)

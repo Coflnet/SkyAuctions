@@ -17,7 +17,7 @@ public record ScyllaArchiveAuditOptions
     public ConsistencyLevel Consistency { get; init; } = ConsistencyLevel.All;
     /// <summary>First month audited; defaults to the sweep's <c>OLDEST_MONTH</c>.</summary>
     public int OldestMonth { get; init; } = new ScyllaArchiveOptions().OldestMonth;
-    /// <summary>Last month audited; defaults to the sweep's <c>NEWEST_MONTH</c>.</summary>
+    /// <summary>Last month audited; defaults to the newest month of the sweep (<see cref="ScyllaArchiveOptions.ForSweep"/>).</summary>
     public int NewestMonth { get; init; } = new ScyllaArchiveOptions().NewestMonth;
     /// <summary>Throttle: partitions read per minute.</summary>
     public int PartitionsPerMinute { get; init; } = 30;
@@ -33,7 +33,7 @@ public record ScyllaArchiveAuditOptions
     /// <summary>Read <c>ARCHIVE:AUDIT_*</c> (and the sweep's months as defaults); invalid values fall back to the defaults.</summary>
     public static ScyllaArchiveAuditOptions From(IConfiguration config)
     {
-        var sweep = ScyllaArchiveOptions.From(config);
+        var sweep = ScyllaArchiveOptions.ForSweep(config);
         var d = new ScyllaArchiveAuditOptions { OldestMonth = sweep.OldestMonth, NewestMonth = sweep.NewestMonth };
         var s = config.GetSection("ARCHIVE");
         var (oldest, newest) = Months(s["AUDIT_MONTHS"], d.OldestMonth, d.NewestMonth);

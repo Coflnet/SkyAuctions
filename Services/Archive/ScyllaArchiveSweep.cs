@@ -84,7 +84,7 @@ namespace Coflnet.Sky.Auctions.Archive
 
     /// <summary>
     /// Phase 2 of the auction archive: adds the Scylla rows (<c>weekly_auctions_2</c>) of the months
-    /// [<c>ARCHIVE:OLDEST_MONTH</c>, <c>ARCHIVE:NEWEST_MONTH</c>] that phase 1 (SkyIndexer, MariaDB) does not have.
+    /// [<c>ARCHIVE:OLDEST_MONTH</c>, <c>ARCHIVE:SWEEP_NEWEST_MONTH</c>, default <c>NEWEST_MONTH</c>] that phase 1 (SkyIndexer, MariaDB) does not have.
     /// SkyAuctions only reads MariaDB (its user is read-only): the phase-1 sentinel and tag rows, and <c>auction_locations</c>.
     /// Per tag-month: phase-1 parts are read (never rewritten), the Scylla partitions overlapping the month are paged (LocalOne,
     /// per-page retry resuming from the paging state), rows are deduped per auction, rows phase 1 has are only cross-checked,
@@ -174,7 +174,7 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <inheritdoc/>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            var options = ScyllaArchiveOptions.From(config);
+            var options = ScyllaArchiveOptions.ForSweep(config);
             if (!options.Enabled)
                 return;
             if (!store.IsEnabled || meta == null)
@@ -199,7 +199,7 @@ namespace Coflnet.Sky.Auctions.Archive
                 try
                 {
                     var completed = await RunOnceAsync(DateTime.UtcNow, stoppingToken).ConfigureAwait(false);
-                    var pause = PauseAfterPass(ScyllaArchiveOptions.From(config));
+                    var pause = PauseAfterPass(ScyllaArchiveOptions.ForSweep(config));
                     logger.LogInformation("Scylla archive pass done ({Completed} months completed); next pass in {Pause} min", completed, pause.TotalMinutes);
                     await Delay(pause, stoppingToken).ConfigureAwait(false);
                 }
@@ -263,7 +263,7 @@ namespace Coflnet.Sky.Auctions.Archive
         /// </summary>
         internal async Task<int> RunOnceAsync(DateTime nowUtc, CancellationToken cancellationToken)
         {
-            var options = ScyllaArchiveOptions.From(config);
+            var options = ScyllaArchiveOptions.ForSweep(config);
             lastPassWaitingForImport = false;
             nameResolver = null; // reloaded (lazily) once per pass
             await DropOutOfRangeRedoKeysAsync(options).ConfigureAwait(false);

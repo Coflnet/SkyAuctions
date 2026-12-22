@@ -54,4 +54,14 @@ public class ScyllaArchiveOptionsTests
         Assert.That(o.EffectiveMaxPart, Is.EqualTo(254));
         Assert.That(o.PageRetries, Is.Zero);
     }
+
+    [Test]
+    public void SweepNewestMonth_ExtendsSweepAndAudit_ButNotTheMonthsExportsReadScyllaFor()
+    {
+        var config = Config(("NEWEST_MONTH", "2024-02"), ("SWEEP_NEWEST_MONTH", "2026-11"));
+        Assert.That(ScyllaArchiveOptions.ForSweep(config).NewestMonth, Is.EqualTo(202611));
+        Assert.That(ScyllaArchiveAuditOptions.From(config).NewestMonth, Is.EqualTo(202611));
+        Assert.That(ScyllaArchiveOptions.From(config).NewestMonth, Is.EqualTo(202402), "ExportService passes these options to ReaderExportArchive");
+        Assert.That(ScyllaArchiveOptions.ForSweep(Config(("NEWEST_MONTH", "2024-02"), ("SWEEP_NEWEST_MONTH", ""))).NewestMonth, Is.EqualTo(202402));
+    }
 }

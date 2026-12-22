@@ -253,7 +253,9 @@ writes MariaDB** (its `DBConnection` is a read-only user): it writes R2 objects 
 `ScyllaArchiveImportWorker` does every MariaDB write.
 
 - **Scope:** months `ARCHIVE:OLDEST_MONTH` .. `ARCHIVE:NEWEST_MONTH` (defaults 2019-07 .. 2021-03, the months where MariaDB only
-  holds leftovers). The sweep never goes past `NEWEST_MONTH`.
+  holds leftovers). The sweep never goes past `NEWEST_MONTH`, or `ARCHIVE:SWEEP_NEWEST_MONTH` when that is set. Item exports read Scylla for
+  archived months up to `NEWEST_MONTH` without `scylla_at` and fail when Scylla does; `SWEEP_NEWEST_MONTH` extends the sweep and the audit
+  without giving those later months that dependency.
 - **MariaDB, read only:** the month sentinel (`archived_months` row with `tag_id = 0`: exists? `scylla_at`?), the tag's row
   (parts, rows, sold rows, sha256, source; read as a projection), `auction_tags` ids and `auction_locations` (superseded check).
   At start one cheap sentinel query verifies the connection; failures log
@@ -330,7 +332,7 @@ writes MariaDB** (its `DBConnection` is a read-only user): it writes R2 objects 
   `sky_auctions_blob_*` (incl. `_blob_index_conflicts`). SkyIndexer: `sky_indexer_scylla_import_{tags, parts_verified,
   hash_mismatches, index_rows, bidder_rows, bids_without_bidder, months_completed, errors}`.
 - **Config** (`ARCHIVE:*`, defaults in `appsettings.json`): `ENABLED` (false), `START_DELAY_SECONDS`, `OLDEST_MONTH`,
-  `NEWEST_MONTH`, `PAGE_SIZE`, `PAGE_PAUSE_MS`, `PARTITION_PAUSE_MS`, `TAG_PAUSE_MS`, `MONTH_PAUSE_MS`, `IDLE_PAUSE_MINUTES`
+  `NEWEST_MONTH`, `SWEEP_NEWEST_MONTH` (empty = `NEWEST_MONTH`), `PAGE_SIZE`, `PAGE_PAUSE_MS`, `PARTITION_PAUSE_MS`, `TAG_PAUSE_MS`, `MONTH_PAUSE_MS`, `IDLE_PAUSE_MINUTES`
   (pause between passes once the sweep is complete or while phase 1 is behind), `IMPORT_WAIT_MINUTES` (default 5, pause
   between passes while waiting for SkyIndexer to import the previous month), `MAX_ROWS_PER_PART`, `MAX_PART` (at most 254: `archived_months.parts` is
   a tinyint count), `PAGE_RETRIES`, `CIRCUIT_BREAKER_FAILURES`, `CIRCUIT_BREAKER_PAUSE_MINUTES`, `PARTITION_LIST_MAX_AGE_DAYS`, `PARTITION_SCAN_RANGES`,
