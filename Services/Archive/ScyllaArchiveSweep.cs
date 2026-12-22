@@ -174,7 +174,7 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <inheritdoc/>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            var options = ScyllaArchiveOptions.ForSweep(config);
+            var options = ScyllaArchiveOptions.ForSweep(config, logger);
             if (!options.Enabled)
                 return;
             if (!store.IsEnabled || meta == null)
@@ -345,25 +345,28 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <summary>A redo key for a month outside OLDEST..NEWEST can never be served: warn and delete it (checks a window around the range).</summary>
         private async Task DropOutOfRangeRedoKeysAsync(ScyllaArchiveOptions options)
         {
-            var before = options.OldestMonth;
-            for (var i = 0; i < RedoStrayWindowMonths; i++)
-                before = before % 100 == 1 ? (before / 100 - 1) * 100 + 12 : before - 1;
-            var end = options.NewestMonth;
-            for (var i = 0; i < RedoStrayWindowMonths; i++)
-                end = ArchiveMonths.Next(end);
-            for (var month = before; month <= end; month = ArchiveMonths.Next(month))
+            foreach (var month in MonthsAround(options.OldestMonth, options.NewestMonth))
             {
-                if (month == options.OldestMonth)
-                {
-                    month = options.NewestMonth;
-                    continue;
-                }
                 if (await markers.GetAsync(ScyllaArchiveMarkerKeys.Redo(month)).ConfigureAwait(false) == null)
                     continue;
                 logger.LogWarning("Scylla archive: redo of {Month} requested but it is outside {Oldest}..{Newest}; ignoring and deleting the key",
                     ArchiveMonths.Format(month), ArchiveMonths.Format(options.OldestMonth), ArchiveMonths.Format(options.NewestMonth));
                 await markers.DeleteAsync(ScyllaArchiveMarkerKeys.Redo(month)).ConfigureAwait(false);
             }
+        }
+
+        /// <summary>The <see cref="RedoStrayWindowMonths"/> months before <paramref name="oldest"/> and after <paramref name="newest"/>.</summary>
+        private static List<int> MonthsAround(int oldest, int newest)
+        {
+            var months = new List<int>();
+            for (var i = 0; i < RedoStrayWindowMonths; i++)
+            {
+                oldest = ArchiveMonths.Previous(oldest);
+                newest = ArchiveMonths.Next(newest);
+                months.Add(oldest);
+                months.Add(newest);
+            }
+            return months;
         }
 
         /// <summary>

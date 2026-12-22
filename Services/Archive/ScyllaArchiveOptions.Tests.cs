@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 
@@ -63,5 +64,19 @@ public class ScyllaArchiveOptionsTests
         Assert.That(ScyllaArchiveAuditOptions.From(config).NewestMonth, Is.EqualTo(202611));
         Assert.That(ScyllaArchiveOptions.From(config).NewestMonth, Is.EqualTo(202402), "ExportService passes these options to ReaderExportArchive");
         Assert.That(ScyllaArchiveOptions.ForSweep(Config(("NEWEST_MONTH", "2024-02"), ("SWEEP_NEWEST_MONTH", ""))).NewestMonth, Is.EqualTo(202402));
+    }
+
+    [TestCase("2026-13")]
+    [TestCase("nope")]
+    [TestCase("2019-06", Description = "before OLDEST_MONTH")]
+    public void UnusableSweepNewestMonth_IsLoggedAndIgnored(string value)
+    {
+        var config = Config(("NEWEST_MONTH", "2024-02"), ("SWEEP_NEWEST_MONTH", value));
+        var log = new ListLogger<ScyllaArchiveSweep>();
+
+        Assert.That(ScyllaArchiveOptions.ForSweep(config, log).NewestMonth, Is.EqualTo(202402));
+        Assert.That(ScyllaArchiveAuditOptions.From(config).NewestMonth, Is.EqualTo(202402));
+
+        Assert.That(log.Entries.Single().message, Does.Contain("SWEEP_NEWEST_MONTH=" + value));
     }
 }

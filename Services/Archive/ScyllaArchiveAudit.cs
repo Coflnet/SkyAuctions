@@ -269,7 +269,7 @@ public class ScyllaArchiveAudit : BackgroundService
     /// <inheritdoc/>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var options = ScyllaArchiveAuditOptions.From(config);
+        var options = ScyllaArchiveAuditOptions.From(config, logger);
         if (!options.Enabled)
             return;
         if (!store.IsEnabled || meta == null)

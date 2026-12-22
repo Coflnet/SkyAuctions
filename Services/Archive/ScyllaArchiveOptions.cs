@@ -1,6 +1,7 @@
 using System;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace Coflnet.Sky.Auctions.Archive
 {
@@ -48,11 +49,33 @@ namespace Coflnet.Sky.Auctions.Archive
         /// <summary>
         /// The options of the sweep and the audit: <c>ARCHIVE:SWEEP_NEWEST_MONTH</c> (when set) replaces <see cref="NewestMonth"/>. <c>NEWEST_MONTH</c> alone also
         /// decides for which months an export reads Scylla next to the archive, so the sweep can go further without making exports depend on Scylla.
+        /// A <c>SWEEP_NEWEST_MONTH</c> that is no month or before <see cref="OldestMonth"/> is reported to <paramref name="logger"/> and ignored.
         /// </summary>
-        public static ScyllaArchiveOptions ForSweep(IConfiguration config)
+        public static ScyllaArchiveOptions ForSweep(IConfiguration config, ILogger logger = null)
         {
             var options = From(config);
-            return options with { NewestMonth = Month(config["ARCHIVE:SWEEP_NEWEST_MONTH"], options.NewestMonth) };
+            var configured = config["ARCHIVE:SWEEP_NEWEST_MONTH"];
+            if (string.IsNullOrWhiteSpace(configured))
+                return options;
+            if (TryMonth(configured, out var newest) && newest >= options.OldestMonth)
+                return options with { NewestMonth = newest };
+            logger?.LogError("ARCHIVE:SWEEP_NEWEST_MONTH={Value} is not a yyyy-MM month from {Oldest} on; the sweep and the audit use NEWEST_MONTH {Newest}",
+                configured, ArchiveMonths.Format(options.OldestMonth), ArchiveMonths.Format(options.NewestMonth));
+            return options;
+        }
+
+        private static bool TryMonth(string value, out int month)
+        {
+            month = 0;
+            try
+            {
+                month = ArchiveMonths.Parse(value);
+                return true;
+            }
+            catch (Exception ex) when (ex is FormatException || ex is ArgumentOutOfRangeException)
+            {
+                return false;
+            }
         }
 
         /// <summary>Read <c>ARCHIVE:*</c>; missing or invalid values fall back to the defaults.</summary>

@@ -2,6 +2,7 @@ using System;
 using Cassandra;
 using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace Coflnet.Sky.Auctions.Archive;
 
@@ -31,9 +32,9 @@ public record ScyllaArchiveAuditOptions
     public int IdlePauseMinutes { get; init; } = 60;
 
     /// <summary>Read <c>ARCHIVE:AUDIT_*</c> (and the sweep's months as defaults); invalid values fall back to the defaults.</summary>
-    public static ScyllaArchiveAuditOptions From(IConfiguration config)
+    public static ScyllaArchiveAuditOptions From(IConfiguration config, ILogger logger = null)
     {
-        var sweep = ScyllaArchiveOptions.ForSweep(config);
+        var sweep = ScyllaArchiveOptions.ForSweep(config, logger);
         var d = new ScyllaArchiveAuditOptions { OldestMonth = sweep.OldestMonth, NewestMonth = sweep.NewestMonth };
         var s = config.GetSection("ARCHIVE");
         var (oldest, newest) = Months(s["AUDIT_MONTHS"], d.OldestMonth, d.NewestMonth);

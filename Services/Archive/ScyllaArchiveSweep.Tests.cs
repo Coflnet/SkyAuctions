@@ -1185,6 +1185,14 @@ public class ScyllaArchiveSweepTests
     }
 
     [Test]
+    [CancelAfter(20_000)]
+    public async Task InvertedMonthRange_EndsThePass_InsteadOfLoopingForever(CancellationToken cancellationToken)
+    {
+        sweep = Sweep(("ARCHIVE:OLDEST_MONTH", "2020-08"), ("ARCHIVE:NEWEST_MONTH", "2020-06"));
+        Assert.That(await Task.Run(() => sweep.Run(), cancellationToken).WaitAsync(cancellationToken), Is.Zero);
+    }
+
+    [Test]
     public async Task Redo_OutsideConfiguredRange_IsIgnoredAndKeyDeleted()
     {
         Sentinel(Aug);
