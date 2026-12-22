@@ -77,6 +77,12 @@ public class ScyllaArchiveAuditTests
 
         protected override int NextInt(int max) => 0;
 
+        /// <summary>Time that passes with every look at the clock.</summary>
+        public TimeSpan ClockStep;
+        private DateTime clock = Now;
+
+        protected override DateTime UtcNow() => clock += ClockStep;
+
         protected override Task Delay(TimeSpan delay, CancellationToken cancellationToken)
         {
             Delays.Add(delay);
@@ -450,6 +456,80 @@ public class ScyllaArchiveAuditTests
 
     private IEnumerable<KeyValuePair<(string, short), List<List<ScyllaAuditRow>>>> Rebuild(List<SaveAuction> rows)
         => rows.Select(r => new KeyValuePair<(string, short), List<List<ScyllaAuditRow>>>((r.Tag, ScyllaService.GetWeekOrDaysSinceStart(r.Tag, r.End)), new List<List<ScyllaAuditRow>> { new() { Row(Raw(r)) } }));
+
+    [Test]
+    public async Task Checkpoint_IsWrittenByTime_SoSlowPartitionsSurviveAFailedPass()
+    {
+        var rows = Enumerable.Range(1, 5).Select(i => Maria(i, InSep(i + 2), tag: $"TAG{i}")).ToList();
+        foreach (var r in rows)
+        {
+            locations.Tags[(ushort)(10 + r.UId)] = r.Tag;
+            ArchiveMaria(r.Tag, (ushort)(10 + r.UId), Sep, r);
+        }
+        AddScylla(rows.Select(r => Row(Raw(r))).ToArray());
+        audit.ClockStep = ScyllaArchiveAudit.CheckpointInterval;
+        audit.FailPartitionsAfter = 3; // crash while reading the 4th partition, long before AUDIT_CHECKPOINT_PARTITIONS (200)
+        audit.CrashOnBackoff = true;
+
+        Assert.That(async () => await audit.Run(), Throws.TypeOf<SimulatedCrash>());
+
+        Assert.That(Result(Sep)?.NextPartition, Is.EqualTo(3));
+    }
+
+    /// <summary>One <c>unknown</c> partition whose consecutive rows are archived under different tags, more tags than the block cache holds.</summary>
+    private void AddScatteredUnknownPartition(int tags, int rowsPerTag)
+    {
+        var stored = new List<ScyllaAuditRow>();
+        for (var tag = 0; tag < tags; tag++)
+        {
+            var name = $"TAG{tag}";
+            var id = (ushort)(100 + tag);
+            locations.Tags[id] = name;
+            var rows = Enumerable.Range(0, rowsPerTag).Select(i => Maria(1 + tag + i * tags, InSep(3).AddSeconds(tag + i * tags), tag: name)).ToArray();
+            ArchiveMaria(name, id, Sep, rows);
+            stored.AddRange(rows.Select(r => Row(Raw(r))));
+        }
+        foreach (var item in stored)
+        {
+            item.Row.Tag = "unknown";
+            item.Row.TimeKey = ScyllaService.GetWeekOrDaysSinceStart("unknown", item.Row.End);
+        }
+        AddScylla(stored.OrderBy(r => r.Row.End).ToArray());
+    }
+
+    [Test]
+    public async Task ScatteredPartition_LoadsEachBlockOnce_InsteadOfOncePerRow()
+    {
+        var tags = ScyllaArchiveAudit.BlockCacheSize + 4;
+        AddScatteredUnknownPartition(tags, rowsPerTag: 3);
+
+        await audit.Run();
+
+        var result = Result(Sep);
+        Assert.That(Count(result, AuditClass.Equal), Is.EqualTo(tags * 3), "every row is still compared");
+        Assert.That(events.Count(e => e.StartsWith("read:TAG") && e.EndsWith(":uncached")), Is.EqualTo(tags));
+        Assert.That(result.Samples[AuditClass.Equal].Select(s => s.End), Is.Ordered, "recorded in row order, not in block order");
+    }
+
+    [Test]
+    public async Task ScatteredPartition_ResultDoesNotDependOnTheWindowSize()
+    {
+        AddScatteredUnknownPartition(tags: 5, rowsPerTag: 3);
+        await audit.Run();
+        var whole = Result(Sep);
+        store.Objects.Remove(AuctionBlobKeys.Meta(ScyllaArchiveAudit.ResultKey(Sep)));
+
+        var small = new TestableAudit(store, markers, locations, ArchiveTestConfig.Build(("ARCHIVE:AUDIT_SAMPLE_READBACK", "0"))) { WindowRows = 4 };
+        foreach (var kv in audit.Pages) small.Pages[kv.Key] = kv.Value;
+        await small.Run();
+
+        var windowed = Result(Sep);
+        Assert.That(windowed.ClassCounts, Is.EquivalentTo(whole.ClassCounts));
+        Assert.That(windowed.Partitions.Single().Rows, Is.EqualTo(15));
+        Assert.That(windowed.Partitions.Single().Sha256, Is.EqualTo(whole.Partitions.Single().Sha256));
+        Assert.That(windowed.SampleCandidates, Is.EqualTo(whole.SampleCandidates));
+        Assert.That(windowed.Samples[AuditClass.Equal].Select(s => s.Uid), Is.EqualTo(whole.Samples[AuditClass.Equal].Select(s => s.Uid)));
+    }
 
     [Test]
     public async Task PartitionsAreThrottled_ByPartitionsPerMinute()

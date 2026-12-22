@@ -177,6 +177,10 @@ public class ScyllaArchiveAudit : BackgroundService
     internal const int LocationChunkSize = 100;
     /// <summary>Decoded blocks kept.</summary>
     internal const int BlockCacheSize = 16;
+    /// <summary>Rows collected before they are compared grouped by archive block (bounds the memory; a partition is compared in several windows).</summary>
+    internal int WindowRows { get; init; } = 20_000;
+    /// <summary>A checkpoint is written after the partition that passes this age, so a failed pass or a restart does not lose hours of slow partitions.</summary>
+    internal static readonly TimeSpan CheckpointInterval = TimeSpan.FromMinutes(5);
     /// <summary>Archived uids kept per partition as read-back candidates.</summary>
     internal const int CandidatesPerPartition = 5;
     /// <summary>Wait after a failed pass.</summary>
@@ -197,6 +201,8 @@ public class ScyllaArchiveAudit : BackgroundService
     private static readonly Prometheus.Counter auditColumnDiffs = Prometheus.Metrics.CreateCounter("sky_auctions_archive_audit_column_diffs", "needs_merge rows by differing column", "column");
     private static readonly Prometheus.Counter auditErrors = Prometheus.Metrics.CreateCounter("sky_auctions_archive_audit_errors", "Scylla audit pass failures");
     private static readonly Prometheus.Counter auditMonthsDone = Prometheus.Metrics.CreateCounter("sky_auctions_archive_audit_months_done", "Months whose audit result is complete");
+    private static readonly Prometheus.Counter auditBlockLoads = Prometheus.Metrics.CreateCounter("sky_auctions_archive_audit_block_loads", "Archive blocks the audit read from storage");
+    private static readonly Prometheus.Counter auditStepSeconds = Prometheus.Metrics.CreateCounter("sky_auctions_archive_audit_step_seconds", "Seconds the audit waited for each source (scylla, mariadb, r2)", "step");
     private static readonly Prometheus.Counter readBackMismatches = Prometheus.Metrics.CreateCounter("sky_auctions_archive_audit_readback_mismatches", "Sample read-backs through the public reader that differ from Scylla");
 
     private readonly IAuctionBlobStore store;
@@ -231,6 +237,9 @@ public class ScyllaArchiveAudit : BackgroundService
 
     /// <summary>Key of a month's result object.</summary>
     public static string ResultKey(int month) => ResultPrefix + ArchiveMonths.Format(month) + ".msgpack.br";
+
+    /// <summary>A Scylla row waiting for its comparison; <paramref name="Location"/> is null when <c>auction_locations</c> has no row.</summary>
+    private sealed record PendingRow(ScyllaAuditRow Item, long Uid, AuctionLocation Location);
 
     private sealed class CachedBlock
     {
@@ -447,6 +456,7 @@ public class ScyllaArchiveAudit : BackgroundService
         var monthStart = ArchiveMonths.MonthRange(state.Month).start;
         var nextMonthStart = ArchiveMonths.MonthRange(ArchiveMonths.Next(state.Month)).start;
         var sinceCheckpoint = 0;
+        var lastCheckpoint = UtcNow();
         var newCarry = new Dictionary<(string, short), PartitionOutcome>();
         for (var i = state.NextPartition; i < partitions.Count; i++)
         {
@@ -462,10 +472,12 @@ public class ScyllaArchiveAudit : BackgroundService
             Merge(state, outcome, options);
             state.NextPartition = i + 1;
             auditPartitionsDone.Inc();
-            if (++sinceCheckpoint >= options.CheckpointEveryPartitions && state.NextPartition < partitions.Count)
+            var checkpointDue = ++sinceCheckpoint >= options.CheckpointEveryPartitions || UtcNow() - lastCheckpoint >= CheckpointInterval;
+            if (checkpointDue && state.NextPartition < partitions.Count)
             {
                 etag = await Checkpoint(key, state, etag, cancellationToken).ConfigureAwait(false);
                 sinceCheckpoint = 0;
+                lastCheckpoint = UtcNow();
             }
             if (read)
                 await Delay(TimeSpan.FromMilliseconds(60000.0 / options.PartitionsPerMinute), cancellationToken).ConfigureAwait(false);
@@ -595,15 +607,43 @@ public class ScyllaArchiveAudit : BackgroundService
         ForgetProofCaches();
         var outcome = new PartitionOutcome { Partition = new ScyllaAuditPartition { Tag = tag, TimeKey = timeKey } };
         var tuples = new List<(long Uid, long EndTicks, long HighestBid, long WriteTime, long Sold)>();
+        var window = new List<PendingRow>();
         await foreach (var page in ReadPagesAsync(tag, timeKey, options, sweepOptions, cancellationToken).ConfigureAwait(false))
         {
-            var located = await LocateAsync(page.Select(r => ScyllaArchiveRows.UidOf(r.Row)).Distinct().ToList(), cancellationToken).ConfigureAwait(false);
-            foreach (var item in page)
-                await AuditRowAsync(outcome, tuples, item, located, options, cancellationToken).ConfigureAwait(false);
+            window.AddRange(await LocatePageAsync(page, cancellationToken).ConfigureAwait(false));
+            if (window.Count >= WindowRows)
+            {
+                await AuditWindowAsync(outcome, tuples, window, options, cancellationToken).ConfigureAwait(false);
+                window.Clear();
+            }
             await Delay(TimeSpan.FromMilliseconds(sweepOptions.PagePauseMs), cancellationToken).ConfigureAwait(false);
         }
+        await AuditWindowAsync(outcome, tuples, window, options, cancellationToken).ConfigureAwait(false);
         outcome.Partition.Sha256 = HashTuples(tuples);
         return outcome;
+    }
+
+    private async Task<List<PendingRow>> LocatePageAsync(IReadOnlyList<ScyllaAuditRow> page, CancellationToken cancellationToken)
+    {
+        var pending = page.Select(item => (Item: item, Uid: ScyllaArchiveRows.UidOf(item.Row))).ToList();
+        var located = await TimedAsync("mariadb", LocateAsync(pending.Select(p => p.Uid).Distinct().ToList(), cancellationToken)).ConfigureAwait(false);
+        return pending.Select(p => new PendingRow(p.Item, p.Uid, located.GetValueOrDefault(p.Uid))).ToList();
+    }
+
+    /// <summary>
+    /// Compare the rows grouped by the archive block they are located in, so that each block is loaded once per window: consecutive rows of an
+    /// <c>unknown</c> partition are located under hundreds of tags, and in row order nearly every one of them reloaded a whole block.
+    /// The verdicts are recorded in row order, so the result does not depend on the grouping.
+    /// </summary>
+    private async Task AuditWindowAsync(PartitionOutcome outcome, List<(long Uid, long EndTicks, long HighestBid, long WriteTime, long Sold)> tuples,
+        List<PendingRow> window, ScyllaArchiveAuditOptions options, CancellationToken cancellationToken)
+    {
+        var verdicts = new (string Class, IReadOnlyList<string> Columns)[window.Count];
+        var byBlock = Enumerable.Range(0, window.Count).GroupBy(i => (window[i].Location?.TagId, window[i].Location?.Month, window[i].Location?.Part));
+        foreach (var i in byBlock.SelectMany(block => block))
+            verdicts[i] = await ClassifyAsync(window[i], cancellationToken).ConfigureAwait(false);
+        for (var i = 0; i < window.Count; i++)
+            AddRow(outcome, tuples, window[i], verdicts[i], options);
     }
 
     /// <summary>Blocks and tag indexes are re-read for every partition so that a proof never rests on data cached from before the partition was read.</summary>
@@ -614,11 +654,11 @@ public class ScyllaArchiveAudit : BackgroundService
         indexes.Clear();
     }
 
-    private async Task AuditRowAsync(PartitionOutcome outcome, List<(long Uid, long EndTicks, long HighestBid, long WriteTime, long Sold)> tuples, ScyllaAuditRow item,
-        IReadOnlyDictionary<long, AuctionLocation> located, ScyllaArchiveAuditOptions options, CancellationToken cancellationToken)
+    private void AddRow(PartitionOutcome outcome, List<(long Uid, long EndTicks, long HighestBid, long WriteTime, long Sold)> tuples, PendingRow pending,
+        (string Class, IReadOnlyList<string> Columns) verdict, ScyllaArchiveAuditOptions options)
     {
+        var (item, uid, _) = pending;
         var row = item.Row;
-        var uid = ScyllaArchiveRows.UidOf(row);
         var end = ScyllaArchiveRows.EndOf(row);
         var partition = outcome.Partition;
         partition.Rows++;
@@ -628,8 +668,7 @@ public class ScyllaArchiveAudit : BackgroundService
             partition.MaxWriteTime = Math.Max(partition.MaxWriteTime ?? long.MinValue, item.WriteTime.Value);
         tuples.Add((uid, end.Ticks, row.HighestBidAmount, item.WriteTime ?? 0, row.IsSold ? 1 : 0));
         CountNonNullColumns(outcome, row);
-        var (cls, columns) = await ClassifyAsync(row, uid, end, located, cancellationToken).ConfigureAwait(false);
-        (cls, columns) = ScyllaAuditSchema.WithIdCheck(cls, columns, item.Id, row.ItemUid);
+        var (cls, columns) = ScyllaAuditSchema.WithIdCheck(verdict.Class, verdict.Columns, item.Id, row.ItemUid);
         Record(outcome, row, uid, end, cls, columns, options);
     }
 
@@ -664,10 +703,11 @@ public class ScyllaArchiveAudit : BackgroundService
     }
 
     /// <summary>The class of one row and, for needs_merge / missing / bogus_end, the differing columns / a hint.</summary>
-    private async Task<(string Class, IReadOnlyList<string> Columns)> ClassifyAsync(ScyllaAuction row, long uid, DateTime end, IReadOnlyDictionary<long, AuctionLocation> located, CancellationToken cancellationToken)
+    private async Task<(string Class, IReadOnlyList<string> Columns)> ClassifyAsync(PendingRow pending, CancellationToken cancellationToken)
     {
-        var (found, miss) = await FindArchivedAsync(uid, located, cancellationToken).ConfigureAwait(false);
-        if (end < ScyllaArchiveRows.BogusEndBefore)
+        var row = pending.Item.Row;
+        var (found, miss) = await FindArchivedAsync(pending.Uid, pending.Location, cancellationToken).ConfigureAwait(false);
+        if (ScyllaArchiveRows.EndOf(row) < ScyllaArchiveRows.BogusEndBefore)
             return (AuditClass.BogusEnd, new[] { miss == null ? BogusInR2 : BogusNotInR2 });
         if (miss != null)
             return (AuditClass.Missing, new[] { miss });
@@ -677,9 +717,9 @@ public class ScyllaArchiveAudit : BackgroundService
     }
 
     /// <summary>The R2 row of a uid (located by <c>auction_locations</c>, proven by a part that is in the tag index), or the reason there is none.</summary>
-    private async Task<((ArchivedAuctionBlock Block, int Index) Row, string Miss)> FindArchivedAsync(long uid, IReadOnlyDictionary<long, AuctionLocation> located, CancellationToken cancellationToken)
+    private async Task<((ArchivedAuctionBlock Block, int Index) Row, string Miss)> FindArchivedAsync(long uid, AuctionLocation location, CancellationToken cancellationToken)
     {
-        if (!located.TryGetValue(uid, out var location))
+        if (location == null)
             return (default, "no_location");
         var tag = await locations.GetTagNameAsync(location.TagId, cancellationToken).ConfigureAwait(false);
         if (tag == null)
@@ -741,7 +781,8 @@ public class ScyllaArchiveAudit : BackgroundService
         var key = (tag, month, part);
         if (blocks.TryGetValue(key, out var cached))
             return cached;
-        var block = await store.ReadBlockAsync(tag, month, part, true, cancellationToken).ConfigureAwait(false);
+        auditBlockLoads.Inc();
+        var block = await TimedAsync("r2", store.ReadBlockAsync(tag, month, part, true, cancellationToken)).ConfigureAwait(false);
         if (block == null)
             return null;
         var rowOf = new Dictionary<long, int>(block.RowCount);
@@ -846,7 +887,7 @@ public class ScyllaArchiveAudit : BackgroundService
         {
             try
             {
-                return await FetchPageAsync(tag, timeKey, pagingState, sweepOptions.PageSize, options.Consistency, cancellationToken).ConfigureAwait(false);
+                return await TimedAsync("scylla", FetchPageAsync(tag, timeKey, pagingState, sweepOptions.PageSize, options.Consistency, cancellationToken)).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -960,6 +1001,22 @@ public class ScyllaArchiveAudit : BackgroundService
         using var db = new ArchiveContext();
         return await db.ArchivedMonths.AsNoTracking().AnyAsync(m => m.TagId == 0 && m.Month == index && m.ScyllaAt != null, cancellationToken).ConfigureAwait(false);
     }
+
+    private static async Task<T> TimedAsync<T>(string step, Task<T> work)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            return await work.ConfigureAwait(false);
+        }
+        finally
+        {
+            auditStepSeconds.WithLabels(step).Inc(watch.Elapsed.TotalSeconds);
+        }
+    }
+
+    /// <summary>Clock of the checkpoint interval (overridden in tests).</summary>
+    protected virtual DateTime UtcNow() => DateTime.UtcNow;
 
     /// <summary>Random number in <c>[0, max)</c> (overridden in tests).</summary>
     protected virtual int NextInt(int max) => Random.Shared.Next(max);
