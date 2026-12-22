@@ -1,6 +1,11 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using Coflnet.Sky.Auctions.Services;
+using Coflnet.Sky.Core.Archive;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.Auctions.Archive;
@@ -78,5 +83,23 @@ public class ScyllaArchiveOptionsTests
         Assert.That(ScyllaArchiveAuditOptions.From(config).NewestMonth, Is.EqualTo(202402));
 
         Assert.That(log.Entries.Single().message, Does.Contain("SWEEP_NEWEST_MONTH=" + value));
+    }
+
+    [Test]
+    public async Task ExportService_DoesNotWaitForScyllaRowsOfMonthsOnlyTheSweepRangeCovers()
+    {
+        const int month = 202410;
+        var store = new InMemoryAuctionBlobStore();
+        await store.WriteIndexAsync(new ArchivedTagIndex { Tag = "HYPERION" }.Upsert(new ArchivedMonthEntry
+        {
+            Month = month, Parts = 1, Rows = 1, SoldRows = 1, PartSha256 = new List<string> { "x" }, Source = ArchivedAuctionBlock.SourceMariaDb,
+        }));
+        var reader = new ArchivedAuctionReader(store, new InMemoryLocationLookup(), NullLogger.Instance);
+        var service = new ExportService(null, null, null, NullLogger<ExportService>.Instance,
+            Config(("NEWEST_MONTH", "2024-02"), ("SWEEP_NEWEST_MONTH", "2026-11")), archiveReader: reader);
+        var archive = (IExportArchive)typeof(ExportService).GetField("archive", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(service);
+
+        // with the sweep's range this would ask MariaDB for scylla_at (not available here) and read Scylla
+        Assert.That((await archive.ArchivedMonthsAsync("HYPERION", default))[month], Is.True);
     }
 }

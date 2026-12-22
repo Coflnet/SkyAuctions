@@ -1185,6 +1185,19 @@ public class ScyllaArchiveSweepTests
     }
 
     [Test]
+    public async Task SweepNewestMonth_IsSweptPastNewestMonth()
+    {
+        sweep = Sweep(("ARCHIVE:NEWEST_MONTH", "2020-08"), ("ARCHIVE:SWEEP_NEWEST_MONTH", "2020-09"));
+        AddScylla(Scylla(1, InSep(3)));
+        Imported(Aug);
+        Sentinel(Sep);
+
+        Assert.That(await sweep.Run(), Is.EqualTo(1));
+
+        Assert.That(Manifest(Sep).CompletedAt, Is.Not.Null);
+    }
+
+    [Test]
     [CancelAfter(20_000)]
     public async Task InvertedMonthRange_EndsThePass_InsteadOfLoopingForever(CancellationToken cancellationToken)
     {
