@@ -22,22 +22,31 @@ public class ScyllaService
     public ISession Session { get; set; }
 
     public const int MaxRandomItemUid = 9999;
+    private const string AuctionsTableName = "weekly_auctions_2";
     private Table<ScyllaAuction> _auctionsTable;
+    /// <summary>weekly_auctions_2, throws when its reads are switched off</summary>
     public Table<ScyllaAuction> AuctionsTable
     {
         get
         {
-            if (_auctionsTable == null)
-            {
-                _auctionsTable = GetWeeklyAuctionsTable();
-            }
-            return _auctionsTable;
+            TableOptions.AssertReadable();
+            return PrivacyAuctionsTable;
         }
         set
         {
             _auctionsTable = value;
         }
     }
+    /// <summary>
+    /// weekly_auctions_2 for privacy exports and erasures, which have to work for as long as the table exists
+    /// (<see cref="AuctionsTableExists"/>), whatever <see cref="TableOptions"/> say
+    /// </summary>
+    internal Table<ScyllaAuction> PrivacyAuctionsTable => _auctionsTable ??= GetWeeklyAuctionsTable();
+
+    /// <summary>Whether weekly_auctions_2 is written and read</summary>
+    public ScyllaAuctionTableOptions TableOptions { get; }
+    private readonly IMariaDbAuctions mariaDb;
+
     /// <summary>
     /// Table of past queries for quick access
     /// </summary>
@@ -62,8 +71,11 @@ public class ScyllaService
     private S3AuctionStorage S3Storage { get; set; }
     private ShadowReadService ShadowRead { get; set; }
 
-    public ScyllaService(ISession session, ILogger<ScyllaService> logger, FilterEngine filterEngine, S3AuctionStorage s3Storage = null, ShadowReadService shadowRead = null)
+    public ScyllaService(ISession session, ILogger<ScyllaService> logger, FilterEngine filterEngine, S3AuctionStorage s3Storage = null, ShadowReadService shadowRead = null,
+        ScyllaAuctionTableOptions tableOptions = null, IMariaDbAuctions mariaDb = null)
     {
+        TableOptions = tableOptions ?? new ScyllaAuctionTableOptions();
+        this.mariaDb = mariaDb;
         Session = session;
         Logger = logger;
         FilterEngine = filterEngine;
@@ -73,25 +85,36 @@ public class ScyllaService
 
     public async Task Create()
     {
-        Logger.LogInformation("Creating tables");
+        Logger.LogInformation("Creating tables, weekly_auctions_2 writes: {Write}, reads: {Read}", TableOptions.WriteEnabled, TableOptions.ReadEnabled);
         // drop tables
         //Session.Execute("DROP TABLE IF EXISTS auctions");
-        var auctionsTable = GetWeeklyAuctionsTable();
         var bidsTable = GetBidsTable();
         var queryTable = GetQueryArchiveTable();
-        await auctionsTable.CreateIfNotExistsAsync();
-        await bidsTable.CreateIfNotExistsAsync();
-        await queryTable.CreateIfNotExistsAsync();
+        if (TableOptions.ReadEnabled)
+            await CreateTable(AuctionsTable);
+        await CreateTable(bidsTable);
+        await CreateTable(queryTable);
 
-        AuctionsTable = auctionsTable;
         BidsTable = bidsTable;
         QueryArchiveTable = queryTable;
         Logger.LogInformation("Created tables");
         await Task.Delay(1000);
     }
 
+    /// <summary>Creates a table if it is missing (a seam for tests)</summary>
+    protected virtual Task CreateTable<T>(Table<T> table) => table.CreateIfNotExistsAsync();
+
+    /// <summary>Whether weekly_auctions_2 still exists (a seam for tests)</summary>
+    internal virtual async Task<bool> AuctionsTableExists()
+    {
+        var found = await Session.ExecuteAsync(new SimpleStatement(
+            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", Session.Keyspace, AuctionsTableName));
+        return !found.IsExhausted();
+    }
+
     public async Task InsertAuction(SaveAuction auction)
     {
+        TableOptions.AssertWritable();
         PlayerOptOut.Mask(auction);
         if (auction.AuctioneerId == null && auction.Tag == null && auction.HighestBidAmount == 0)
             return;
@@ -246,7 +269,7 @@ public class ScyllaService
             .Column(t => t.HighestBidder, cm => cm.WithSecondaryIndex())
             .Column(t => t.Bids, cm => cm.Ignore())
         );
-        return new Table<ScyllaAuction>(Session, mapping, "weekly_auctions_2");
+        return new Table<ScyllaAuction>(Session, mapping, AuctionsTableName);
     }
 
     private Table<QueryArchive> GetQueryArchiveTable()
@@ -322,8 +345,7 @@ public class ScyllaService
     public async Task<SaveAuction[]> GetAuction(Guid uuid)
     {
         var uid = AuctionService.Instance.GetId(uuid.ToString("N"));
-        var result = await AuctionsTable.Where(a => a.AuctionUid == uid).ExecuteAsync();
-        var auctions = result.ToArray();
+        var auctions = TableOptions.ReadEnabled ? await FindRows(uid) : Array.Empty<ScyllaAuction>();
         
         // If not found in ScyllaDB and S3 storage is available, try S3
         if (auctions.Length == 0 && S3Storage != null)
@@ -339,6 +361,10 @@ public class ScyllaService
         
         return auctions.Select(ReadRow).ToArray();
     }
+
+    /// <summary>The stored versions of an auction (a seam for tests)</summary>
+    internal virtual async Task<ScyllaAuction[]> FindRows(long uid)
+        => (await AuctionsTable.Where(a => a.AuctionUid == uid).ExecuteAsync()).ToArray();
 
     public async Task<SaveAuction> GetCombinedAuction(Guid uuid)
     {
@@ -424,7 +450,27 @@ public class ScyllaService
         };
     }
 
+    /// <summary>
+    /// Auctions a player created. While new auctions are written to Scylla they come from there. Otherwise the newest come from
+    /// MariaDB, continued with the older ones Scylla still has while its reads are on.
+    /// </summary>
     public async Task<IEnumerable<SaveAuction>> GetRecentFromPlayer(Guid playerUuid, DateTime before, int amount)
+    {
+        if (TableOptions.WriteEnabled)
+            return await GetPlayerFromScylla(playerUuid, before, amount);
+        var recent = await mariaDb.ReadPlayerAsync(playerUuid, before, amount);
+        if (!TableOptions.ReadEnabled || recent.Count >= amount)
+            return recent;
+        // Scylla can also return both versions (listed and sold) of every auction MariaDB has
+        var older = await GetPlayerFromScylla(playerUuid, before, amount + 2 * recent.Count);
+        // MariaDB first: it wins over the versions Scylla has of the same auction
+        return recent.Concat(older.Where(a => a.End < before))
+            .DistinctBy(a => AuctionIdentity.NormalizeUuid(a.Uuid))
+            .OrderByDescending(a => a.End).Take(amount).ToList();
+    }
+
+    /// <summary>The auctions of a player in Scylla in no particular order (a seam for tests)</summary>
+    internal virtual async Task<List<SaveAuction>> GetPlayerFromScylla(Guid playerUuid, DateTime before, int amount)
     {
         var minTime = before - TimeSpan.FromDays(30);
         var statement = AuctionsTable.Where(a => a.Auctioneer == playerUuid).AllowFiltering().Take(amount);
@@ -496,8 +542,9 @@ public class ScyllaService
         });
     }
 
-    internal async Task InsertAuctionsOfTag(IEnumerable<SaveAuction> auctions)
+    internal virtual async Task InsertAuctionsOfTag(IEnumerable<SaveAuction> auctions)
     {
+        TableOptions.AssertWritable();
         auctions = auctions.ToList();
         foreach (var auction in auctions)
             PlayerOptOut.Mask(auction);
@@ -567,7 +614,7 @@ public class ScyllaService
         }
     }
 
-    internal async Task InsertBids(IEnumerable<SaveBids> bids)
+    internal virtual async Task InsertBids(IEnumerable<SaveBids> bids)
     {
         if (bids == null)
             return;
@@ -595,18 +642,8 @@ public class ScyllaService
             // max 2 days, positive
             days = Math.Min(2, Math.Max(0, days));
         }
-        var currentMonth = GetWeekOrDaysSinceStart(itemTag, DateTime.UtcNow);
-        var previousMonth = currentMonth - 1;
-        var batch = await AuctionsTable.Where(a => a.Tag == itemTag && (a.TimeKey == currentMonth || a.TimeKey == previousMonth)
-                    && a.End > DateTime.UtcNow - TimeSpan.FromDays(days) && a.End < DateTime.UtcNow && a.IsSold).ExecuteAsync();
-
-        var rows = batch.ToList();
-        var result = FilterEngine.Filter(rows.Select(ReadRow), dictionary).ToList();
-        if (ShadowRead != null && ShadowRead.IsEnabled)
-        {
-            // Shadow read against the S3 archive for the current month - useful once live mirroring is on.
-            ShadowRead.CompareTagMonth("sumary", itemTag, DateTime.UtcNow, rows.Select(ReadRow).ToList());
-        }
+        var sold = TableOptions.WriteEnabled ? await GetSoldFromScylla(itemTag, days) : await GetSoldFromMariaDb(itemTag, days);
+        var result = FilterEngine.Filter(sold, dictionary).ToList();
         if (result.Count == 0)
             return new PriceSumary();
         if (result.GroupBy(a => a.Uuid).Any(g => g.Count() > 1))
@@ -620,6 +657,32 @@ public class ScyllaService
             Med = result.OrderBy(a => a.HighestBidAmount).Skip(result.Count() / 2).First().HighestBidAmount,
             Mode = result.GroupBy(a => a.HighestBidAmount).OrderByDescending(g => g.Count()).First().Key,
         };
+    }
+
+    private async Task<List<SaveAuction>> GetSoldFromMariaDb(string itemTag, double days)
+    {
+        var end = DateTime.UtcNow;
+        var sold = new List<SaveAuction>();
+        await foreach (var auction in mariaDb.ReadSoldAsync(itemTag, end.AddDays(-days), end, default))
+            sold.Add(auction);
+        return sold;
+    }
+
+    /// <summary>Auctions sold in the last days in Scylla (a seam for tests)</summary>
+    internal virtual async Task<List<SaveAuction>> GetSoldFromScylla(string itemTag, double days)
+    {
+        var currentMonth = GetWeekOrDaysSinceStart(itemTag, DateTime.UtcNow);
+        var previousMonth = currentMonth - 1;
+        var batch = await AuctionsTable.Where(a => a.Tag == itemTag && (a.TimeKey == currentMonth || a.TimeKey == previousMonth)
+                    && a.End > DateTime.UtcNow - TimeSpan.FromDays(days) && a.End < DateTime.UtcNow && a.IsSold).ExecuteAsync();
+
+        var rows = batch.ToList();
+        if (ShadowRead != null && ShadowRead.IsEnabled)
+        {
+            // Shadow read against the S3 archive for the current month - useful once live mirroring is on.
+            ShadowRead.CompareTagMonth("sumary", itemTag, DateTime.UtcNow, rows.Select(ReadRow).ToList());
+        }
+        return rows.Select(ReadRow).ToList();
     }
     public async Task<List<SaveAuction>> GetRecentBatch(string itemTag)
     {

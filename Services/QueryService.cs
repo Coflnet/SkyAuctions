@@ -23,9 +23,14 @@ public class QueryService
     private readonly S3AuctionStorage s3Storage;
     private readonly ShadowReadService shadowRead;
     private readonly int monthsInScylla;
+    private readonly IExportLive mariaDb;
+    private readonly IExportArchive archive;
 
-    public QueryService(ScyllaService scyllaService, ILogger<QueryService> logger, FilterEngine filterService, IPlayerNameApi playerNameApi, IConfiguration config, S3AuctionStorage s3Storage = null, ShadowReadService shadowRead = null)
+    public QueryService(ScyllaService scyllaService, ILogger<QueryService> logger, FilterEngine filterService, IPlayerNameApi playerNameApi, IConfiguration config, S3AuctionStorage s3Storage = null, ShadowReadService shadowRead = null,
+        IExportLive mariaDb = null, IExportArchive archive = null)
     {
+        this.mariaDb = mariaDb;
+        this.archive = archive;
         this.scyllaService = scyllaService;
         this.logger = logger;
         this.filterService = filterService;
@@ -71,7 +76,31 @@ public class QueryService
         return history;
     }
 
-    internal async IAsyncEnumerable<SaveAuction> GetFiltered(string itemTag, Dictionary<string, string> filters, DateTime start, DateTime end, int amount = 1000)
+    /// <summary>
+    /// Sold auctions that ended in (<paramref name="start"/>, <paramref name="end"/>]. Without new auctions in Scylla they come from
+    /// where the exports read them (<see cref="ExportRowSource"/>): the archive v2 for archived months and MariaDB for the others.
+    /// </summary>
+    internal IAsyncEnumerable<SaveAuction> GetFiltered(string itemTag, Dictionary<string, string> filters, DateTime start, DateTime end, int amount = 1000)
+        => scyllaService.TableOptions.WriteEnabled
+            ? GetFilteredFromScylla(itemTag, filters, start, end, amount)
+            : GetFilteredFromMariaDb(itemTag, filters, start, end, amount);
+
+    private async IAsyncEnumerable<SaveAuction> GetFilteredFromMariaDb(string itemTag, Dictionary<string, string> filters, DateTime start, DateTime end, int amount)
+    {
+        var matches = CompileFilter(filters);
+        var source = new ExportRowSource(archive, mariaDb, new ScyllaExportLive(this));
+        var returnCount = 0;
+        await foreach (var auction in source.ReadSoldAsync(itemTag, start, end))
+        {
+            if (!matches(auction))
+                continue;
+            yield return auction;
+            if (++returnCount >= amount)
+                yield break;
+        }
+    }
+
+    private async IAsyncEnumerable<SaveAuction> GetFilteredFromScylla(string itemTag, Dictionary<string, string> filters, DateTime start, DateTime end, int amount)
     {
         var table = scyllaService.AuctionsTable;
         var endKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, end);
@@ -132,10 +161,13 @@ public class QueryService
     /// <summary>
     /// Sold auctions of <paramref name="itemTag"/> in Scylla that ended in [<paramref name="from"/>, <paramref name="to"/>), newest time key first
     /// and newest first within a time key. Unfiltered and without the legacy S3 blobs: the export reads archived months from the archive v2.
+    /// With reads off this fails instead of leaving rows out: it is only read for archived months whose Scylla rows are not merged yet.
     /// </summary>
-    internal async IAsyncEnumerable<SaveAuction> GetSoldFromScylla(string itemTag, DateTime from, DateTime to,
+    internal virtual async IAsyncEnumerable<SaveAuction> GetSoldFromScylla(string itemTag, DateTime from, DateTime to,
         [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken ct = default)
     {
+        if (!scyllaService.TableOptions.ReadEnabled)
+            throw new CoflnetException("archive_incomplete", $"The auctions of {from:yyyy-MM} are not completely archived yet, please try a different time range");
         var table = scyllaService.AuctionsTable;
         var endKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, to);
         var startKey = ScyllaService.GetWeekOrDaysSinceStart(itemTag, from);
@@ -210,7 +242,7 @@ public class QueryService
         var playerIds = await playerNameApi.PlayerNameNamesBatchPostAsync(result.Select(a => a.AuctioneerId).Distinct().ToList());
         return result.Select(a => new ItemPrices.AuctionPreview()
         {
-            End = a.End,
+            End = DateTime.SpecifyKind(a.End, DateTimeKind.Utc), // MariaDB rows have no kind
             Price = a.HighestBidAmount,
             Seller = a.AuctioneerId,
             Uuid = a.Uuid,

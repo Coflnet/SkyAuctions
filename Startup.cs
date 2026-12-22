@@ -124,6 +124,9 @@ public class Startup
             Console.WriteLine("Connected to Cassandra");
             return session;
         });
+        // weekly_auctions_2 is being replaced by MariaDB (recent) and the R2 archive (history), see MIGRATION.md
+        var auctionTable = ScyllaAuctionTableOptions.From(Configuration);
+        services.AddSingleton(auctionTable);
         services.AddSingleton<ScyllaService>();
         services.AddSingleton<QueryService>();
         services.AddSingleton<FilterEngine>();
@@ -133,7 +136,8 @@ public class Startup
         services.AddSingleton(p => new RedisExportJobStore(
             () => p.GetRequiredKeyedService<IConnectionMultiplexer>(Archive.ScyllaArchiveRedis.ServiceKey).GetDatabase()));
         services.AddSingleton<IExportJobStore>(p => p.GetRequiredService<RedisExportJobStore>());
-        services.AddSingleton<IExportLive, MariaDbExportLive>();
+        services.AddSingleton<IMariaDbAuctions, MariaDbExportLive>();
+        services.AddSingleton<IExportLive>(p => p.GetRequiredService<IMariaDbAuctions>());
         services.AddSingleton<ExportService>(p =>
         {
             var import = new CassandraExportJobImport(p, p.GetRequiredService<RedisExportJobStore>(), Configuration,
@@ -180,7 +184,7 @@ public class Startup
             services.AddHostedService<BloomFilterInitializer>();
             
             // Backfill services (migrate data to S3)
-            if (Configuration.GetValue<bool>("S3:BackfillScylla"))
+            if (Configuration.GetValue<bool>("S3:BackfillScylla") && auctionTable.ReadEnabled)
             {
                 services.AddHostedService<ScyllaToS3BackfillService>();
             }
@@ -199,7 +203,10 @@ public class Startup
             // Auction archive v2 read side (/api/archive/v2/..., Controllers/ArchiveV2Controller.cs): R2 blocks + read-only MariaDB index tables
             Coflnet.Sky.Core.Archive.ArchivedAuctionReaderServiceCollectionExtensions.AddArchivedAuctionReader(services);
             services.AddSingleton<Archive.ArchiveReadService>();
-            if (Configuration.GetValue<bool>("ARCHIVE:ENABLED") || Configuration.GetValue<bool>("ARCHIVE:AUDIT_ENABLED"))
+            services.AddSingleton<IExportArchive>(p => new ReaderExportArchive(
+                p.GetRequiredService<Coflnet.Sky.Core.Archive.ArchivedAuctionReader>(), Archive.ScyllaArchiveOptions.From(Configuration)));
+            // the sweep and the audit read weekly_auctions_2
+            if (auctionTable.ReadEnabled && (Configuration.GetValue<bool>("ARCHIVE:ENABLED") || Configuration.GetValue<bool>("ARCHIVE:AUDIT_ENABLED")))
             {
                 services.AddSingleton<Archive.IScyllaArchiveMarkers>(p => new Archive.RedisScyllaArchiveMarkers(
                     () => p.GetRequiredKeyedService<IConnectionMultiplexer>(Archive.ScyllaArchiveRedis.ServiceKey)));

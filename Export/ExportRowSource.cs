@@ -32,6 +32,13 @@ public interface IExportLive
     IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, CancellationToken ct);
 }
 
+/// <summary>The auctions in MariaDB, for everything that needs recent ones.</summary>
+public interface IMariaDbAuctions : IExportLive
+{
+    /// <summary>The newest auctions a player created that ended before <paramref name="before"/>, newest first. Empty for opted-out players.</summary>
+    Task<List<SaveAuction>> ReadPlayerAsync(Guid player, DateTime before, int amount);
+}
+
 /// <summary>
 /// The sold auctions of an export, newest first, one month at a time. A month the archive v2 has completely is read from the archive only;
 /// an archived month whose Scylla-only rows are not merged yet is read from the archive and then from Scylla for the rows the archive
@@ -203,10 +210,12 @@ public class ReaderExportArchive : IExportArchive
         => ArchiveReadService.ToSaveAuction(auction);
 }
 
-/// <summary>Reads unarchived export rows from MariaDB in bounded pages.</summary>
-public class MariaDbExportLive : IExportLive
+/// <summary>Reads unarchived export rows from MariaDB in bounded pages, and the auctions of a player.</summary>
+public class MariaDbExportLive : IMariaDbAuctions
 {
     private const int PageSize = 1000;
+    /// <summary>Most auctions of a player that are read at once.</summary>
+    internal const int MaxPlayerAuctions = 1000;
     private readonly IServiceScopeFactory scopeFactory;
 
     public MariaDbExportLive(IServiceScopeFactory scopeFactory)
@@ -247,6 +256,37 @@ public class MariaDbExportLive : IExportLive
             // the End bound on its own keeps the (ItemId, End) index range tight for every page
             pageQuery = sold.Where(a => a.End <= lastEnd && (a.End < lastEnd || a.Id < lastId));
         }
+    }
+
+    /// <inheritdoc/>
+    public async Task<List<SaveAuction>> ReadPlayerAsync(Guid player, DateTime before, int amount)
+    {
+        if (amount <= 0 || PlayerOptOut.IsOptedOut(player))
+            return new List<SaveAuction>();
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<HypixelContext>();
+        var uuid = player.ToString("N");
+        var sellerId = await db.Players.AsNoTracking().Where(p => p.UuId == uuid).Select(p => p.Id).FirstOrDefaultAsync();
+        if (sellerId == 0)
+            return new List<SaveAuction>();
+        var rows = await PlayerQuery(db, sellerId, before, amount).WithAuctionDetails().AsSplitQuery().ToListAsync();
+        return rows.Select(ToExportRow).Select(WithUtcTimes).OrderByDescending(a => a.End).ToList();
+    }
+
+    /// <summary>Ordered by id like the player page of SkyApi: that is the order of the SellerId index, sorting by End would load every auction of the player.</summary>
+    internal static IQueryable<SaveAuction> PlayerQuery(HypixelContext db, int sellerId, DateTime before, int amount)
+        => db.Auctions.AsNoTracking().Where(a => a.SellerId == sellerId && a.End < before)
+            .OrderByDescending(a => a.Id).Take(Math.Min(amount, MaxPlayerAuctions));
+
+    /// <summary>MariaDB returns UTC times without a kind, which would be serialized without the Z that Scylla and archive rows have.</summary>
+    private static SaveAuction WithUtcTimes(SaveAuction row)
+    {
+        row.Start = DateTime.SpecifyKind(row.Start, DateTimeKind.Utc);
+        row.End = DateTime.SpecifyKind(row.End, DateTimeKind.Utc);
+        row.ItemCreatedAt = DateTime.SpecifyKind(row.ItemCreatedAt, DateTimeKind.Utc);
+        foreach (var bid in row.Bids)
+            bid.Timestamp = DateTime.SpecifyKind(bid.Timestamp, DateTimeKind.Utc);
+        return row;
     }
 
     /// <summary>

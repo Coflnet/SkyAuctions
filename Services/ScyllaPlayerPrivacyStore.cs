@@ -48,9 +48,18 @@ public class ScyllaPlayerPrivacyStore : IPlayerPrivacyStore
         return (await scylla.GetBidsTableInstance().Where(b => b.BidderUuid == player).ExecuteAsync()).ToList();
     }
 
-    // same shape as ScyllaService.GetRecentFromPlayer (index + ALLOW FILTERING), but read page by page
-    public Task<List<ScyllaAuction>> GetAuctionsBySeller(Guid player, CancellationToken ct) =>
-        ReadPaged(scylla.AuctionsTable.Where(a => a.Auctioneer == player).AllowFiltering(), ct);
+    private Task<bool> auctionsTableExists;
+
+    /// <summary>Checked once per request: rows have to be erased for as long as the table exists, afterwards there are none</summary>
+    private Task<bool> AuctionsTableExists() => auctionsTableExists ??= scylla.AuctionsTableExists();
+
+    // same shape as ScyllaService.GetPlayerFromScylla (index + ALLOW FILTERING), but read page by page
+    public async Task<List<ScyllaAuction>> GetAuctionsBySeller(Guid player, CancellationToken ct)
+    {
+        if (!await AuctionsTableExists())
+            return new List<ScyllaAuction>();
+        return await ReadPaged(scylla.PrivacyAuctionsTable.Where(a => a.Auctioneer == player).AllowFiltering(), ct);
+    }
 
     private async Task<List<ScyllaAuction>> ReadPaged(CqlQuery<ScyllaAuction> query, CancellationToken ct)
     {
@@ -78,8 +87,10 @@ public class ScyllaPlayerPrivacyStore : IPlayerPrivacyStore
     public async Task<List<ScyllaAuction>> GetAuctionsByAuctionUuid(Guid auctionUuid, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (!await AuctionsTableExists())
+            return new List<ScyllaAuction>();
         var uid = AuctionService.Instance.GetId(auctionUuid.ToString("N"));
-        return (await scylla.AuctionsTable.Where(a => a.AuctionUid == uid).ExecuteAsync()).ToList();
+        return (await scylla.PrivacyAuctionsTable.Where(a => a.AuctionUid == uid).ExecuteAsync()).ToList();
     }
 
 

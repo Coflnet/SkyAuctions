@@ -328,19 +328,10 @@ public class SellsCollector : BackgroundService
         {
             await scyllaService.InsertBids(b.OrderByDescending(b => b.Count()).SelectMany(i => i));
         });
-        await Parallel.ForEachAsync(ab.GroupBy(a => a.Tag).Select(g => g.Batch(10)).SelectMany(g => g), options,
-        async (a, c) =>
-        {
-            try
-            {
-                await scyllaService.InsertAuctionsOfTag(a);
-            }
-            catch (System.Exception)
-            {
-                logger.LogError($"Error while inserting {a.First().Tag}\n{Newtonsoft.Json.JsonConvert.SerializeObject(a)}");
-                throw;
-            }
-        });
+        // with writes off the messages are still consumed and committed: the bids and the S3 mirror need them, and the
+        // offsets stay current, so switching writes on again continues with new auctions instead of replaying old ones
+        if (scyllaService.TableOptions.WriteEnabled)
+            await InsertAuctionRows(ab, options);
         await Task.WhenAll(bidsTask);
 
         if (mirrorLiveDataToS3)
@@ -354,6 +345,23 @@ public class SellsCollector : BackgroundService
                 logger.LogError(e, "S3 live mirroring failed; continuing without blocking Scylla ingestion");
             }
         }
+    }
+
+    private Task InsertAuctionRows(IEnumerable<SaveAuction> ab, ParallelOptions options)
+    {
+        return Parallel.ForEachAsync(ab.GroupBy(a => a.Tag).Select(g => g.Batch(10)).SelectMany(g => g), options,
+        async (a, c) =>
+        {
+            try
+            {
+                await scyllaService.InsertAuctionsOfTag(a);
+            }
+            catch (System.Exception)
+            {
+                logger.LogError($"Error while inserting {a.First().Tag}\n{Newtonsoft.Json.JsonConvert.SerializeObject(a)}");
+                throw;
+            }
+        });
     }
 
     private async Task InsertSellsToS3(IEnumerable<SaveAuction> ab)

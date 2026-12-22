@@ -55,7 +55,7 @@ public class ExportJobStoreTests
         Assert.That(stored, Is.EqualTo(job.ForStorage()).UsingPropertiesComparer());
     }
 
-    private sealed class InMemoryJobs : IExportJobStore
+    internal sealed class InMemoryJobs : IExportJobStore
     {
         private readonly Dictionary<(string Email, Guid JobId), string> rows = new();
         public int ActiveReads { get; private set; }

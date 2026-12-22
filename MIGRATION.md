@@ -373,3 +373,47 @@ v2 archive through the core `Coflnet.Sky.Core.Archive.ArchivedAuctionReader` (R2
 - `GET /api/archive/v2/player/{sellerId}/sells?fromMonth=&toMonth=&limit=`: via `auction_sellers` (the player's own auctions, sold or not), same limits (default 100, at most 1000). Both `/bids` and `/sells` page with `before=<endUnixSeconds>:<uid>` (newest first; a full page sets the response header `X-Next-Before` to the cursor of the next page), return an empty list for an opted-out player and opted-out participants are masked on every archive read path by the core reader (`ArchivePrivacy.Mask`: by uuid, tag-month, export, bids, sells). Erasure of a player in the archive runs in SkyIndexer (`privacy erase`), because it needs MariaDB write access. The generated `Coflnet.Sky.Auctions.Client` is not regenerated here (`Client/generate.sh` from the swagger document); regenerate it when a consumer needs the endpoint.
 - `GET /api/archive/v2/verify/{tag}/{yyyy-MM}`: uncached read of every part, recomputed SHA-256 against the tag index and
   `archived_months.sha256` (over the parts the row counts; phase-2 parts only after SkyIndexer imported them).
+
+## Switching off `weekly_auctions_2`
+
+Recent auctions come from MariaDB and history from the archive v2 in R2, so the table can go in two steps, each with its own
+setting. Both default to `true` (the behaviour before the settings existed); a value that is no boolean fails the start.
+
+| Setting | Environment variable | `false` means |
+|---------|----------------------|---------------|
+| `SCYLLA_AUCTIONS:WRITE_ENABLED` | `SCYLLA_AUCTIONS__WRITE_ENABLED` | no auction is added to the table, recent data is read from MariaDB, the table is still read for older data |
+| `SCYLLA_AUCTIONS:READ_ENABLED` | `SCYLLA_AUCTIONS__READ_ENABLED` | the table is neither read, written nor created at startup; also switches writes off (an insert reads first) and does not start the sweep, the audit and the Scylla backfill |
+
+The `bids` and `query_archive` tables are not affected. **Privacy exports and erasures ignore both settings**: they use the table
+for as long as it exists and skip it once it is dropped.
+
+What the endpoints read:
+
+| Endpoint | Both on | Writes off | Both off |
+|----------|---------|------------|----------|
+| `GET /api/auction/{uuid}` (SkyApi) | MariaDB, archive v2, Scylla, old S3 blobs | same | same without Scylla, 404 when none has it |
+| `POST /export`, `GET /export/jobs/{email}`, abort (SkyApi) | archive v2, MariaDB, Scylla for archived months without `scylla_at` | same | same without Scylla; a job that needs a month without `scylla_at` fails with `archive_incomplete` instead of leaving rows out |
+| `GET /api/archive/v2/...` (SkyApi: `player/{id}/sells`) | archive v2 | same | same |
+| `GET /api/player/{uuid}/auctions`, recent part of `/api/player/archive/{uuid}/history` | Scylla | MariaDB (newest 1000 at most), then Scylla | MariaDB |
+| `GET /api/prices/item/price/{tag}` | Scylla (fails since before the settings: the driver does not support the `\|\|` of its query) | MariaDB | MariaDB |
+| `GET /api/prices/item/price/{tag}/history`, `GET /api/auctions/tag/{tag}/recent/overview` | Scylla | like the exports | like the exports, `archive_incomplete` (400) |
+| `DELETE /api/restore/{uuid}`, `/import/migrate` | Scylla | 400 `scylla_auction_writes_disabled` | same |
+
+**Kafka:** with writes off the consumer group `sky-auctions` keeps consuming and committing, because the bids, the metrics and the
+S3 mirror come from the same messages. Switching writes on again therefore continues with new auctions, without a replay or a
+backlog, and the table keeps a gap for the time writes were off. While writes are on recent data is read from Scylla, so the gap
+is visible in the price summary, the overview and the player auctions. To fill it, stop the service, reset the offsets of the group
+to the time writes were switched off (as far back as the topic retains) and start it with writes on: inserting an auction again
+overwrites the same row.
+
+Order:
+
+1. Deploy with the defaults.
+2. `SCYLLA_AUCTIONS__WRITE_ENABLED=false`. The startup log says `weekly_auctions_2 writes: False, reads: True`.
+3. Wait until every month of `ARCHIVE:OLDEST_MONTH..NEWEST_MONTH` has `scylla_at` on its sentinel and the audit has no open
+   findings, and until every later month in the table is in MariaDB or the archive.
+4. `SCYLLA_AUCTIONS__READ_ENABLED=false`. Keep the `ARCHIVE:*_MONTH` range configured, the exports use it.
+   SkyIndexer deletes a month from MariaDB only once its sentinel has `scylla_at` (`REQUIRE_SCYLLA_IMPORT`). The sweep that leads
+   to it no longer runs, so its retention stops at the first month without the marker until that gate is changed for the months
+   after the sweep's range.
+5. Drop the table. Until then it holds personal data that erasures have to reach, which they do.
