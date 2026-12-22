@@ -68,8 +68,13 @@ public class RestoreService
         return auction;
     }
 
+    /// <summary>
+    /// Requests the deletion of auctions from MariaDB after making sure that Scylla has them, so it is refused when
+    /// new auctions are not written to Scylla: MariaDB may then hold the only copy.
+    /// </summary>
     public async Task RemoveAuction(params Guid[] auctionids)
     {
+        scyllaService.TableOptions.AssertWritable();
         var uids = auctionids.Select(id => AuctionService.Instance.GetId(id.ToString("N")));
         var auctions = await context.Auctions.Where(a => uids.Contains(a.UId))
                         .Include(a => a.Enchantments)

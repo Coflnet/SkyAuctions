@@ -32,6 +32,13 @@ public interface IExportLive
     IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, CancellationToken ct);
 }
 
+/// <summary>The auctions in MariaDB, for everything that needs recent ones.</summary>
+public interface IMariaDbAuctions : IExportLive
+{
+    /// <summary>The newest auctions a player created that ended before <paramref name="before"/>, newest first. Empty for opted-out players.</summary>
+    Task<List<SaveAuction>> ReadPlayerAsync(Guid player, DateTime before, int amount);
+}
+
 /// <summary>
 /// The sold auctions of an export, newest first, one month at a time. A month the archive v2 has completely is read from the archive only;
 /// an archived month whose Scylla-only rows are not merged yet is read from the archive and then from Scylla for the rows the archive
@@ -49,12 +56,12 @@ public class ExportRowSource
 
     /// <param name="archive">Null when the archive is not configured: then every month is read from MariaDB.</param>
     /// <param name="live">The MariaDB source.</param>
-    /// <param name="scylla">The source for missing rows of partially archived months.</param>
+    /// <param name="scylla">The source for missing rows of partially archived months, or null when Scylla auction reads are disabled.</param>
     public ExportRowSource(IExportArchive archive, IExportLive live, IExportLive scylla)
     {
         this.archive = archive;
         this.live = live ?? throw new ArgumentNullException(nameof(live));
-        this.scylla = scylla ?? throw new ArgumentNullException(nameof(scylla));
+        this.scylla = scylla;
     }
 
     /// <summary>Called with the month (<c>yyyyMM</c>) and where it is read from, before its rows.</summary>
@@ -100,6 +107,8 @@ public class ExportRowSource
             var to = end < monthEnd ? end : monthEnd;
             var source = !archived.TryGetValue(month, out var complete) ? MonthSource.MariaDb
                 : complete ? MonthSource.Archive : MonthSource.ArchiveAndScylla;
+            if (source == MonthSource.ArchiveAndScylla && scylla == null)
+                throw new CoflnetException("archive_incomplete", $"The auctions of {monthStart:yyyy-MM} are not completely archived yet, please try a different time range");
             OnMonth?.Invoke(month, source);
             if (source == MonthSource.MariaDb)
             {
@@ -203,10 +212,12 @@ public class ReaderExportArchive : IExportArchive
         => ArchiveReadService.ToSaveAuction(auction);
 }
 
-/// <summary>Reads unarchived export rows from MariaDB in bounded pages.</summary>
-public class MariaDbExportLive : IExportLive
+/// <summary>Reads unarchived export rows from MariaDB in bounded pages, and the auctions of a player.</summary>
+public class MariaDbExportLive : IMariaDbAuctions
 {
     private const int PageSize = 1000;
+    /// <summary>Most auctions of a player that are read at once.</summary>
+    internal const int MaxPlayerAuctions = 1000;
     private readonly IServiceScopeFactory scopeFactory;
 
     public MariaDbExportLive(IServiceScopeFactory scopeFactory)
@@ -247,6 +258,40 @@ public class MariaDbExportLive : IExportLive
             // the End bound on its own keeps the (ItemId, End) index range tight for every page
             pageQuery = sold.Where(a => a.End <= lastEnd && (a.End < lastEnd || a.Id < lastId));
         }
+    }
+
+    /// <inheritdoc/>
+    public async Task<List<SaveAuction>> ReadPlayerAsync(Guid player, DateTime before, int amount)
+    {
+        if (amount <= 0 || PlayerOptOut.IsOptedOut(player))
+            return new List<SaveAuction>();
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<HypixelContext>();
+        var uuid = player.ToString("N");
+        var sellerId = await db.Players.AsNoTracking().Where(p => p.UuId == uuid).Select(p => p.Id).FirstOrDefaultAsync();
+        if (sellerId == 0)
+            return new List<SaveAuction>();
+        return ToPlayerRows(await PlayerQuery(db.Auctions, sellerId, before, amount).WithAuctionDetails().AsSplitQuery().ToListAsync());
+    }
+
+    /// <summary>Order before limiting so an older listing that ended later is not skipped by the next page.</summary>
+    internal static IQueryable<SaveAuction> PlayerQuery(IQueryable<SaveAuction> auctions, int sellerId, DateTime before, int amount)
+        => auctions.AsNoTracking().Where(a => a.SellerId == sellerId && a.End < before)
+            .OrderByDescending(a => a.End).ThenByDescending(a => a.Id).Take(Math.Min(amount, MaxPlayerAuctions));
+
+    /// <summary>Loaded rows as they are returned: opted-out players masked, times marked as UTC, newest first.</summary>
+    internal static List<SaveAuction> ToPlayerRows(IEnumerable<SaveAuction> rows)
+        => rows.Select(ToExportRow).Select(WithUtcTimes).OrderByDescending(a => a.End).ToList();
+
+    /// <summary>MariaDB returns UTC times without a kind, which would be serialized without the Z that Scylla and archive rows have.</summary>
+    private static SaveAuction WithUtcTimes(SaveAuction row)
+    {
+        row.Start = DateTime.SpecifyKind(row.Start, DateTimeKind.Utc);
+        row.End = DateTime.SpecifyKind(row.End, DateTimeKind.Utc);
+        row.ItemCreatedAt = DateTime.SpecifyKind(row.ItemCreatedAt, DateTimeKind.Utc);
+        foreach (var bid in row.Bids)
+            bid.Timestamp = DateTime.SpecifyKind(bid.Timestamp, DateTimeKind.Utc);
+        return row;
     }
 
     /// <summary>
