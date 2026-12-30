@@ -40,8 +40,8 @@ public interface IMariaDbAuctions : IExportLive
 }
 
 /// <summary>
-/// Sold auctions, newest month first. The current UTC month and unarchived months come from MariaDB.
-/// Earlier archived months come from the archive, supplemented by missing Scylla rows (by auction uuid)
+/// Sold auctions, newest month first. Months still open or missing from the archive come from MariaDB.
+/// Closed, published months come from the archive, supplemented by missing Scylla rows (by auction uuid)
 /// until the merge is complete. A failing read fails the export instead of leaving a month out.
 /// The range is (start, end] like the EndAfter/EndBefore filters of the old export.
 /// </summary>
@@ -64,6 +64,8 @@ public class ExportRowSource
         this.scylla = scylla;
     }
 
+    internal Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
+
     /// <summary>Called with the month (<c>yyyyMM</c>) and where it is read from, before its rows.</summary>
     public Action<int, MonthSource> OnMonth { get; set; }
 
@@ -74,7 +76,7 @@ public class ExportRowSource
         Archive,
         /// <summary>The archive, then Scylla for rows the archive lacks.</summary>
         ArchiveAndScylla,
-        /// <summary>MariaDB only, the month is not archived.</summary>
+        /// <summary>MariaDB only, the month is still open or has no archive.</summary>
         MariaDb,
     }
 
@@ -92,9 +94,9 @@ public class ExportRowSource
         if (start < firstStart)
             start = firstStart;
 
-        var currentMonth = ArchiveMonths.MonthOf(DateTime.UtcNow);
+        var newestClosed = ArchiveMonths.NewestClosed(UtcNow());
         var oldest = ArchiveMonths.MonthOf(start);
-        var archived = archive != null && oldest < currentMonth
+        var archived = archive != null && oldest <= newestClosed
             ? await archive.ArchivedMonthsAsync(tag, ct).ConfigureAwait(false)
             : null;
 
@@ -107,7 +109,7 @@ public class ExportRowSource
             var from = start > monthStart ? start : monthStart;
             var to = end < monthEnd ? end : monthEnd;
             var source = MonthSource.MariaDb;
-            if (month < currentMonth && archived != null && archived.TryGetValue(month, out var complete))
+            if (month <= newestClosed && archived != null && archived.TryGetValue(month, out var complete))
                 source = complete ? MonthSource.Archive : MonthSource.ArchiveAndScylla;
             if (source == MonthSource.ArchiveAndScylla && scylla == null)
                 throw new CoflnetException("archive_incomplete", $"The auctions of {monthStart:yyyy-MM} are not completely archived yet, please try a different time range");

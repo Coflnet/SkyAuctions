@@ -114,28 +114,30 @@ public class ExportRowSourceTests
         return result;
     }
 
-    [Test]
-    public async Task CurrentMonthSkipsTheArchiveIndex()
+    [TestCase(1)]
+    [TestCase(14)]
+    public async Task OpenMonthsSkipTheArchiveIndex(int januaryDay)
     {
-        var current = ArchiveMonths.MonthOf(DateTime.UtcNow);
-        var (start, _) = ArchiveMonths.MonthRange(current);
+        var now = Utc(2027, 1, januaryDay).AddHours(12);
         var archive = new Moq.Mock<IExportArchive>(Moq.MockBehavior.Strict);
-        var source = new ExportRowSource(archive.Object, new FakeLive(), null);
+        var source = new ExportRowSource(archive.Object, new FakeLive(), null) { UtcNow = () => now };
 
-        Assert.That(await Read(source, start, start.AddDays(1)), Is.EqualTo(new[] { $"live-{current}" }));
+        Assert.That(await Read(source, Utc(2026, 12, 1), now), Is.EqualTo(new[] { "live-202701", "live-202612" }));
     }
 
-    [Test]
-    public async Task CurrentMonthUsesMariaDbEvenWhenListedAlongsideArchivedHistory()
+    [TestCase(-1, true, "live-202612")]
+    [TestCase(0, false, "live-202612")]
+    [TestCase(0, true, "archive-202612")]
+    public async Task MixedRangeUsesArchiveOnlyOnceClosedAndPublished(int ticksFromClose, bool published, string december)
     {
-        var current = ArchiveMonths.MonthOf(DateTime.UtcNow);
-        var previous = ArchiveMonths.Previous(current);
-        var (start, _) = ArchiveMonths.MonthRange(current);
-        var archive = new FakeArchive { Months = { [current] = true, [previous] = true } };
-        var source = new ExportRowSource(archive, new FakeLive(), null);
+        var now = Utc(2027, 1, 15).AddTicks(ticksFromClose);
+        var archive = new FakeArchive { Months = { [202611] = true, [202701] = true } };
+        if (published)
+            archive.Months[202612] = true;
+        var source = new ExportRowSource(archive, new FakeLive(), null) { UtcNow = () => now };
 
-        Assert.That(await Read(source, start.AddDays(-1), start.AddDays(1)),
-            Is.EqualTo(new[] { $"live-{current}", $"archive-{previous}" }));
+        Assert.That(await Read(source, Utc(2026, 11, 1), now),
+            Is.EqualTo(new[] { "live-202701", december, "archive-202611" }));
     }
 
     [Test]
