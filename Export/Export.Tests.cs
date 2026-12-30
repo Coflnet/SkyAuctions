@@ -115,6 +115,30 @@ public class ExportRowSourceTests
     }
 
     [Test]
+    public async Task CurrentMonthSkipsTheArchiveIndex()
+    {
+        var current = ArchiveMonths.MonthOf(DateTime.UtcNow);
+        var (start, _) = ArchiveMonths.MonthRange(current);
+        var archive = new Moq.Mock<IExportArchive>(Moq.MockBehavior.Strict);
+        var source = new ExportRowSource(archive.Object, new FakeLive(), null);
+
+        Assert.That(await Read(source, start, start.AddDays(1)), Is.EqualTo(new[] { $"live-{current}" }));
+    }
+
+    [Test]
+    public async Task CurrentMonthUsesMariaDbEvenWhenListedAlongsideArchivedHistory()
+    {
+        var current = ArchiveMonths.MonthOf(DateTime.UtcNow);
+        var previous = ArchiveMonths.Previous(current);
+        var (start, _) = ArchiveMonths.MonthRange(current);
+        var archive = new FakeArchive { Months = { [current] = true, [previous] = true } };
+        var source = new ExportRowSource(archive, new FakeLive(), null);
+
+        Assert.That(await Read(source, start.AddDays(-1), start.AddDays(1)),
+            Is.EqualTo(new[] { $"live-{current}", $"archive-{previous}" }));
+    }
+
+    [Test]
     public async Task ArchivedMonthsComeFromTheArchiveAndTheRestFromMariaDbNewestFirst()
     {
         var archive = new FakeArchive { Months = { [202609] = true, [202610] = true } };
