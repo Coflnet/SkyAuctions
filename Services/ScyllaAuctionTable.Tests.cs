@@ -113,11 +113,11 @@ public class ScyllaAuctionTableTests
         public List<SaveAuction> Rows = new();
         public int Reads;
 
-        public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+        public async IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, DateTime from, DateTime to, bool? sold, [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.Yield();
             Reads++;
-            foreach (var row in Rows.Where(r => r.Tag == tag && r.End >= from && r.End < to && r.HighestBidAmount > 0).OrderByDescending(r => r.End))
+            foreach (var row in Rows.Where(r => r.Tag == tag && r.End >= from && r.End < to && (sold == null || (r.HighestBidAmount > 0) == sold)).OrderByDescending(r => r.End))
                 yield return row;
         }
 
@@ -429,7 +429,7 @@ public class ScyllaAuctionTableTests
     private const string Email = "user@example.com";
 
     /// <summary>Requests an export like SkyApi, waits for the job and returns it with the uploaded CSV.</summary>
-    private static async Task<(ExportService.ExportRequest Job, string Csv)> Export(FakeScylla scylla, FakeMariaDb mariaDb, ArchivedAuctionReader archive, string source, DateTime start, DateTime end)
+    private static async Task<(ExportService.ExportRequest Job, string Csv)> Export(FakeScylla scylla, FakeMariaDb mariaDb, ArchivedAuctionReader archive, string source, DateTime start, DateTime end, string sold = null, bool full = false)
     {
         // the merge state of a month (scylla_at) is read from MariaDB, a merged source needs no lookup
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string> { ["ARCHIVE:NEWEST_MONTH"] = source == "merged" ? "2019-08" : "2021-03" }).Build();
@@ -444,7 +444,13 @@ public class ScyllaAuctionTableTests
         using var service = new ExportService(new ExportJobStoreTests.InMemoryJobs(), mariaDb, new FakeQuery(scylla, mariaDb), NullLogger<ExportService>.Instance, config,
             new S3StorageService(client.Object, config, NullLogger<S3StorageService>.Instance), archive);
         var controller = new ExportController(service);
-        await controller.LegacyRequestExport(new() { ByEmail = Email, ItemTag = Tag, Start = start, End = end });
+        await controller.LegacyRequestExport(new()
+        {
+            ByEmail = Email, ItemTag = Tag, Start = start, End = end,
+            Filters = sold == null ? null : new() { ["Sold"] = sold },
+            Flags = sold == null ? ExportService.ExportFlags.None : ExportService.ExportFlags.UniqueItems,
+            Columns = full ? new() { "full" } : null,
+        });
         await service.StartAsync(default);
         try
         {
@@ -478,6 +484,31 @@ public class ScyllaAuctionTableTests
         Assert.That(scylla.Reads, Is.Empty);
     }
 
+    [TestCase(null, false, "4,2")]
+    [TestCase("true", true, "4,2")]
+    [TestCase("false", false, "3,1")]
+    [TestCase("false", true, "3,1")]
+    [TestCase("all", false, "4,3,2,1")]
+    [TestCase("all", true, "4,3,2,1")]
+    public async Task ExportOutcomeAppliesToBothStores(string sold, bool full, string ids)
+    {
+        var archive = ArchiveOf(Row(1, SepStart.AddDays(3), 0), Row(2, SepStart.AddDays(5)));
+        var maria = new FakeMariaDb { Rows = { Row(3, SepStart.AddDays(32), 0), Row(4, SepStart.AddDays(33)) } };
+        var (job, csv) = await Export(new FakeScylla(false, false), maria, archive, "merged", SepStart, SepStart.AddDays(40), sold, full);
+
+        Assert.That(job.Status, Is.EqualTo(ExportService.ExportStatus.Done), job.Error);
+        Assert.That(job.Flags.HasFlag(ExportService.ExportFlags.UniqueItems), Is.EqualTo(sold == "true"));
+        var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.That(lines.Skip(1).Select(l => l.Split(',')[0]), Is.EqualTo(ids.Split(',').Select(id => Uuid(long.Parse(id)))));
+        var includesUnsold = sold is "false" or "all";
+        Assert.That(lines[0].Split(',').Count(c => c == "sold"), Is.EqualTo(includesUnsold ? 1 : 0));
+        if (includesUnsold)
+        {
+            Assert.That(lines[0].Split(',').Count(c => c == "startingBid"), Is.EqualTo(1));
+            Assert.That(lines.Skip(1).Select(l => l.Split(',').Last()), Is.EqualTo(ids.Split(',').Select(id => (id is "4" or "2").ToString())));
+        }
+    }
+
     [TestCaseSource(nameof(Combinations))]
     public async Task RowsOfAMonthWithoutMergedScyllaRowsComeFromScyllaOrFailExplicitly(bool write, bool read)
     {
@@ -489,10 +520,10 @@ public class ScyllaAuctionTableTests
 
         if (read)
         {
-            Assert.That((await ToList(source.ReadSoldAsync(Tag, SepStart, SepStart.AddDays(9)))).Select(r => r.Uuid), Is.EqualTo(new[] { Uuid(1), Uuid(3) }));
+            Assert.That((await ToList(source.ReadEndedAsync(Tag, SepStart, SepStart.AddDays(9)))).Select(r => r.Uuid), Is.EqualTo(new[] { Uuid(1), Uuid(3) }));
             return;
         }
-        var error = Assert.ThrowsAsync<CoflnetException>(() => ToList(source.ReadSoldAsync(Tag, SepStart, SepStart.AddDays(9))));
+        var error = Assert.ThrowsAsync<CoflnetException>(() => ToList(source.ReadEndedAsync(Tag, SepStart, SepStart.AddDays(9))));
         Assert.That(error.Slug, Is.EqualTo("archive_incomplete"));
         Assert.That(ExportService.UserFacingError(error), Does.Contain("2020-09"), "the message of the failed export job");
     }

@@ -663,7 +663,7 @@ public class ScyllaService
     {
         var end = DateTime.UtcNow;
         var sold = new List<SaveAuction>();
-        await foreach (var auction in mariaDb.ReadSoldAsync(itemTag, end.AddDays(-days), end, default))
+        await foreach (var auction in mariaDb.ReadEndedAsync(itemTag, end.AddDays(-days), end, sold: true, default))
             sold.Add(auction);
         return sold;
     }
