@@ -18,7 +18,7 @@ using RestSharp;
 namespace Coflnet.Sky.Auctions.Services;
 
 /// <summary>
-/// Runs archive exports one at a time: the sold auctions of a tag in a time range are read month by month (archive v2 where it has the
+/// Runs archive exports one at a time: the ended auctions of a tag in a time range are read month by month (archive v2 where it has the
 /// month, MariaDB otherwise), filtered, and streamed as CSV into the bucket under <see cref="ExportRetention.Prefix"/>.
 /// The file can be downloaded through a link signed on every read for <see cref="ExportRetention.Duration"/> after the export finished,
 /// and is deleted afterwards. Jobs live in Redis; pending and interrupted jobs are picked up again after a restart.
@@ -237,9 +237,10 @@ public class ExportService : BackgroundService
         if (request.End > DateTime.UtcNow.AddMinutes(5))
             throw new CoflnetException("end_in_future", "End time may not be in the future");
 
-        var writer = new ExportCsvWriter(request.Columns)
+        var filters = ItemFilters(request.Filters, out var sold);
+        var writer = new ExportCsvWriter(request.Columns, includeUnsold: sold != true)
         {
-            Filter = queryService.CompileFilter(ItemFilters(request.Filters)),
+            Filter = queryService.CompileFilter(filters),
             Users = (request.Users ?? new List<string>())
                 .Where(u => !string.IsNullOrWhiteSpace(u))
                 .Select(ExportCsvWriter.Normalize)
@@ -268,7 +269,7 @@ public class ExportService : BackgroundService
         {
             await using (var text = new StreamWriter(upload, new UTF8Encoding(false), 64 * 1024, leaveOpen: true))
             {
-                rowCount = await writer.WriteAsync(source.ReadSoldAsync(request.ItemTag, request.Start, request.End, ct), text, ct);
+                rowCount = await writer.WriteAsync(source.ReadEndedAsync(request.ItemTag, request.Start, request.End, sold, ct), text, ct);
             }
             await upload.CompleteAsync();
             bytes = upload.BytesWritten;
@@ -316,7 +317,13 @@ public class ExportService : BackgroundService
         _ = new ExportCsvWriter(request.Columns);
         try
         {
-            queryService.CompileFilter(ItemFilters(request.Filters));
+            // Store the canonical key used by the exports page.
+            var outcome = request.Filters?.Keys.SingleOrDefault(k => k.Trim().Equals("Sold", StringComparison.OrdinalIgnoreCase));
+            if (outcome != null && request.Filters.Remove(outcome, out var value))
+                request.Filters["Sold"] = value?.Trim();
+            queryService.CompileFilter(ItemFilters(request.Filters, out var sold));
+            if (sold != true)
+                request.Flags &= ~ExportFlags.UniqueItems;
         }
         catch (CoflnetException)
         {
@@ -470,12 +477,24 @@ public class ExportService : BackgroundService
         return job;
     }
 
-    /// <summary>The filters of a job without the time range, which the export reads as <see cref="ExportRequest.Start"/>/<see cref="ExportRequest.End"/>.</summary>
-    internal static Dictionary<string, string> ItemFilters(Dictionary<string, string> filters)
-        => (filters ?? new Dictionary<string, string>())
+    /// <summary>Time and sale status are applied by the stores. Omitted Sold keeps existing exports sold-only.</summary>
+    internal static Dictionary<string, string> ItemFilters(Dictionary<string, string> filters, out bool? sold)
+    {
+        var items = (filters ?? new Dictionary<string, string>())
             .Where(kv => !kv.Key.Trim().Equals("EndAfter", StringComparison.OrdinalIgnoreCase)
                       && !kv.Key.Trim().Equals("EndBefore", StringComparison.OrdinalIgnoreCase))
             .ToDictionary(kv => kv.Key, kv => kv.Value);
+        sold = true;
+        if (items.Remove("Sold", out var value))
+            sold = value?.ToLowerInvariant() switch
+            {
+                "true" => true,
+                "false" => false,
+                "all" => null,
+                _ => throw new CoflnetException("invalid_filter", "Sold must be true, false or all")
+            };
+        return items;
+    }
 
     /// <summary>Only Discord webhooks are called: anything else would let a user make this service request any url.</summary>
     internal static Uri GetDiscordWebhookUri(string url)

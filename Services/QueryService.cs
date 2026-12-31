@@ -92,7 +92,7 @@ public class QueryService
         var matches = CompileFilter(filters);
         var source = new ExportRowSource(archive, mariaDb, ScyllaExportSource);
         var returnCount = 0;
-        await foreach (var auction in source.ReadSoldAsync(itemTag, start, end))
+        await foreach (var auction in source.ReadEndedAsync(itemTag, start, end, sold: true))
         {
             if (!matches(auction))
                 continue;

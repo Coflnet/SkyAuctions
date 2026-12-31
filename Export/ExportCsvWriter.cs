@@ -39,6 +39,7 @@ public class ExportCsvWriter
         { "uuid", a => a.Uuid ?? string.Empty },
         { "itemTag", a => a.Tag ?? string.Empty },
         { "itemName", a => a.ItemName ?? string.Empty },
+        { "sold", a => (a.HighestBidAmount > 0).ToString() },
         { "highestBidAmount", a => a.HighestBidAmount.ToString(System.Globalization.CultureInfo.InvariantCulture) },
         { "bin", a => a.Bin.ToString() },
         { "endedAt", a => AsUtc(a.End).ToString("O") },
@@ -80,9 +81,14 @@ public class ExportCsvWriter
     public int CancellationCheckInterval { get; init; } = 1000;
 
     /// <param name="columnNames">Columns in order; null or empty: <see cref="DefaultColumns"/>. An unknown name throws <c>invalid_column</c>.</param>
-    public ExportCsvWriter(IReadOnlyList<string> columnNames = null)
+    /// <param name="includeUnsold">Include the outcome and asking price in presets that can contain unsold listings.</param>
+    public ExportCsvWriter(IReadOnlyList<string> columnNames = null, bool includeUnsold = false)
     {
         var names = Resolve(columnNames);
+        if (includeUnsold && names == DefaultColumns)
+            names = [.. DefaultColumns, "startingBid", "sold"];
+        if (includeUnsold && names == FullColumns)
+            names = [.. FullColumns, "sold"];
         columns = new List<(string, Func<SaveAuction, string>)>();
         foreach (var name in names)
         {

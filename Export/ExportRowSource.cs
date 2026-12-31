@@ -21,15 +21,15 @@ public interface IExportArchive
     /// </summary>
     Task<IReadOnlyDictionary<int, bool>> ArchivedMonthsAsync(string tag, CancellationToken ct);
 
-    /// <summary>Sold auctions of an archived month that ended in [<paramref name="from"/>, <paramref name="to"/>), newest first.</summary>
-    IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, CancellationToken ct);
+    /// <summary>Auctions of an archived month ending in [<paramref name="from"/>, <paramref name="to"/>), newest first.</summary>
+    IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, int month, DateTime from, DateTime to, bool? sold, CancellationToken ct);
 }
 
-/// <summary>A database source for sold export rows.</summary>
+/// <summary>A database source for ended auctions.</summary>
 public interface IExportLive
 {
-    /// <summary>Sold auctions that ended in [<paramref name="from"/>, <paramref name="to"/>), newest first.</summary>
-    IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, CancellationToken ct);
+    /// <summary>Auctions ending in [<paramref name="from"/>, <paramref name="to"/>), newest first.</summary>
+    IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, DateTime from, DateTime to, bool? sold, CancellationToken ct);
 }
 
 /// <summary>The auctions in MariaDB, for everything that needs recent ones.</summary>
@@ -40,7 +40,7 @@ public interface IMariaDbAuctions : IExportLive
 }
 
 /// <summary>
-/// Sold auctions, newest month first. Months still open or missing from the archive come from MariaDB.
+/// Ended auctions, newest month first. Months still open or missing from the archive come from MariaDB.
 /// Closed, published months come from the archive, supplemented by missing Scylla rows (by auction uuid)
 /// until the merge is complete. A failing read fails the export instead of leaving a month out.
 /// The range is (start, end] like the EndAfter/EndBefore filters of the old export.
@@ -80,8 +80,8 @@ public class ExportRowSource
         MariaDb,
     }
 
-    /// <summary>Sold auctions of <paramref name="tag"/> that ended after <paramref name="start"/> and at or before <paramref name="end"/>, newest month first.</summary>
-    public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime start, DateTime end, [EnumeratorCancellation] CancellationToken ct = default)
+    /// <summary>Auctions of <paramref name="tag"/> ending after <paramref name="start"/> and at or before <paramref name="end"/>, newest month first. A null sold filter includes both outcomes.</summary>
+    public async IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, DateTime start, DateTime end, bool? sold = true, [EnumeratorCancellation] CancellationToken ct = default)
     {
         // (start, end] as half open [start + 1 tick, end + 1 tick), which the stores read
         start = AsUtc(start).AddTicks(1);
@@ -111,25 +111,26 @@ public class ExportRowSource
             var source = MonthSource.MariaDb;
             if (month <= newestClosed && archived != null && archived.TryGetValue(month, out var complete))
                 source = complete ? MonthSource.Archive : MonthSource.ArchiveAndScylla;
-            if (source == MonthSource.ArchiveAndScylla && scylla == null)
+            // Scylla has pre-sale snapshots with obsolete end dates. Only the completed archive resolves them.
+            if (source == MonthSource.ArchiveAndScylla && (scylla == null || sold != true))
                 throw new CoflnetException("archive_incomplete", $"The auctions of {monthStart:yyyy-MM} are not completely archived yet, please try a different time range");
             OnMonth?.Invoke(month, source);
             if (source == MonthSource.MariaDb)
             {
-                await foreach (var row in live.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                await foreach (var row in live.ReadEndedAsync(tag, from, to, sold, ct).WithCancellation(ct).ConfigureAwait(false))
                     yield return row;
             }
             else
             {
                 // uuids of the month's archived rows, only needed while Scylla may add rows (one month, at most a few 100k)
                 var seen = source == MonthSource.ArchiveAndScylla ? new HashSet<string>(StringComparer.Ordinal) : null;
-                await foreach (var row in archive.ReadSoldAsync(tag, month, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                await foreach (var row in archive.ReadEndedAsync(tag, month, from, to, sold, ct).WithCancellation(ct).ConfigureAwait(false))
                 {
                     seen?.Add(NormalizeUuid(row.Uuid));
                     yield return row;
                 }
                 if (seen != null)
-                    await foreach (var row in scylla.ReadSoldAsync(tag, from, to, ct).WithCancellation(ct).ConfigureAwait(false))
+                    await foreach (var row in scylla.ReadEndedAsync(tag, from, to, sold, ct).WithCancellation(ct).ConfigureAwait(false))
                         if (!seen.Contains(NormalizeUuid(row.Uuid)))
                             yield return row;
             }
@@ -201,9 +202,9 @@ public class ReaderExportArchive : IExportArchive
     }
 
     /// <inheritdoc/>
-    public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+    public async IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, int month, DateTime from, DateTime to, bool? sold, [EnumeratorCancellation] CancellationToken ct)
     {
-        var query = new ArchivedAuctionQuery { EndFrom = from, EndTo = to, Sold = true, Descending = true };
+        var query = new ArchivedAuctionQuery { EndFrom = from, EndTo = to, Sold = sold, Descending = true };
         await foreach (var auction in reader.ReadMonthAsync(tag, month, query, ct).ConfigureAwait(false))
             yield return ToFilterable(auction);
     }
@@ -230,7 +231,7 @@ public class MariaDbExportLive : IMariaDbAuctions
     }
 
     /// <inheritdoc/>
-    public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+    public async IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, DateTime from, DateTime to, bool? sold, [EnumeratorCancellation] CancellationToken ct)
     {
         var bounds = ReadBounds(from, to, DateTime.UtcNow);
         if (bounds == null)
@@ -243,9 +244,11 @@ public class MariaDbExportLive : IMariaDbAuctions
         if (itemId == null)
             yield break;
 
-        var sold = db.Auctions.AsNoTracking()
-            .Where(a => a.ItemId == itemId.Value && a.End >= from && a.End <= upper && a.HighestBidAmount > 0);
-        var pageQuery = sold;
+        var ended = db.Auctions.AsNoTracking()
+            .Where(a => a.ItemId == itemId.Value && a.End >= from && a.End <= upper);
+        if (sold.HasValue)
+            ended = ended.Where(a => (a.HighestBidAmount > 0) == sold.Value);
+        var pageQuery = ended;
         while (true)
         {
             var page = await pageQuery.OrderByDescending(a => a.End).ThenByDescending(a => a.Id).Take(PageSize)
@@ -260,7 +263,7 @@ public class MariaDbExportLive : IMariaDbAuctions
             var lastEnd = page[^1].End;
             var lastId = page[^1].Id;
             // the End bound on its own keeps the (ItemId, End) index range tight for every page
-            pageQuery = sold.Where(a => a.End <= lastEnd && (a.End < lastEnd || a.Id < lastId));
+            pageQuery = ended.Where(a => a.End <= lastEnd && (a.End < lastEnd || a.Id < lastId));
         }
     }
 
@@ -300,7 +303,7 @@ public class MariaDbExportLive : IMariaDbAuctions
 
     /// <summary>
     /// The inclusive MariaDB range of [<paramref name="from"/>, <paramref name="to"/>), null when it is empty. MariaDB also holds running
-    /// auctions that already have a bid, so nothing ending after <paramref name="now"/> is read: Scylla only ever got sold ones.
+    /// auctions that already have a bid, so nothing ending after <paramref name="now"/> is read.
     /// MariaDB stores microseconds, and the export moves its boundaries by a single tick to keep (start, end].
     /// </summary>
     internal static (DateTime From, DateTime Upper)? ReadBounds(DateTime from, DateTime to, DateTime now)
@@ -334,6 +337,6 @@ public class ScyllaExportLive : IExportLive
     }
 
     /// <inheritdoc/>
-    public IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, CancellationToken ct)
+    public IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, DateTime from, DateTime to, bool? sold, CancellationToken ct)
         => queryService.GetSoldFromScylla(tag, from, to, ct);
 }

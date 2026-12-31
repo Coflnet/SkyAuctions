@@ -77,7 +77,7 @@ public class ExportRowSourceTests
 
         public Task<IReadOnlyDictionary<int, bool>> ArchivedMonthsAsync(string tag, CancellationToken ct) => Task.FromResult<IReadOnlyDictionary<int, bool>>(Months);
 
-        public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, int month, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+        public async IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, int month, DateTime from, DateTime to, bool? sold, [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.Yield();
             Reads.Add((month, from, to));
@@ -93,7 +93,7 @@ public class ExportRowSourceTests
         /// <summary>Also returns a row with the uuid the fake archive has for the month (written with dashes and upper case).</summary>
         public bool AlsoArchivedRow;
 
-        public async IAsyncEnumerable<SaveAuction> ReadSoldAsync(string tag, DateTime from, DateTime to, [EnumeratorCancellation] CancellationToken ct)
+        public async IAsyncEnumerable<SaveAuction> ReadEndedAsync(string tag, DateTime from, DateTime to, bool? sold, [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.Yield();
             Reads.Add((from, to));
@@ -106,10 +106,10 @@ public class ExportRowSourceTests
 
     private static DateTime Utc(int y, int m, int d) => new(y, m, d, 0, 0, 0, DateTimeKind.Utc);
 
-    private static async Task<List<string>> Read(ExportRowSource source, DateTime start, DateTime end, CancellationToken ct = default)
+    private static async Task<List<string>> Read(ExportRowSource source, DateTime start, DateTime end, CancellationToken ct = default, bool? sold = true)
     {
         var result = new List<string>();
-        await foreach (var row in source.ReadSoldAsync(Tag, start, end, ct))
+        await foreach (var row in source.ReadEndedAsync(Tag, start, end, sold, ct))
             result.Add(row.Uuid);
         return result;
     }
@@ -191,6 +191,18 @@ public class ExportRowSourceTests
         Assert.That(sources, Is.EqualTo(new[] { ExportRowSource.MonthSource.ArchiveAndScylla, ExportRowSource.MonthSource.Archive }));
         Assert.That(scylla.Reads, Has.Count.EqualTo(1));
         Assert.That(live.Reads, Is.Empty);
+    }
+
+    [TestCase(false)]
+    [TestCase(null)]
+    public void ExportsIncludingUnsoldRejectUnmergedSnapshots(bool? sold)
+    {
+        var archive = new FakeArchive { Months = { [202402] = false } };
+        var scylla = new FakeLive { AlsoArchivedRow = true };
+        var source = new ExportRowSource(archive, new FakeLive(), scylla);
+        var error = Assert.ThrowsAsync<CoflnetException>(() => Read(source, Utc(2024, 2, 1), Utc(2024, 2, 20), sold: sold));
+        Assert.That(error.Slug, Is.EqualTo("archive_incomplete"));
+        Assert.That(scylla.Reads, Is.Empty);
     }
 
     [Test]
@@ -332,7 +344,7 @@ public class ReaderExportArchiveTests
 
         Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new Dictionary<int, bool> { [Sep] = true }));
         var read = new List<SaveAuction>();
-        await foreach (var a in archive.ReadSoldAsync(Tag, Sep, SepStart.AddDays(2), SepStart.AddDays(20), default))
+        await foreach (var a in archive.ReadEndedAsync(Tag, Sep, SepStart.AddDays(2), SepStart.AddDays(20), true, default))
             read.Add(a);
         // day 20 is the exclusive end, day 5 is unsold
         Assert.That(read.Select(a => a.HighestBidAmount), Is.EqualTo(new[] { 700L, 500L }));
@@ -361,7 +373,7 @@ public class ReaderExportArchiveTests
 
         Assert.That(await archive.ArchivedMonthsAsync(Tag, default), Is.EqualTo(new Dictionary<int, bool> { [Sep] = false }), "MariaDB parts without scylla_at are not complete");
         var read = new List<SaveAuction>();
-        await foreach (var a in archive.ReadSoldAsync(Tag, Sep, SepStart, SepStart.AddMonths(1), default))
+        await foreach (var a in archive.ReadEndedAsync(Tag, Sep, SepStart, SepStart.AddMonths(1), true, default))
             read.Add(a);
         Assert.That(read.Single().FlatenedNBT["rarity_upgrades"], Is.EqualTo("1"));
         Assert.That(ExportCsvWriter.ItemUid(read.Single()), Is.EqualTo("abcdef123456"));
@@ -753,8 +765,23 @@ public class ExportServiceRuleTests
     [Test]
     public void TheTimeRangeIsNotAnItemFilterInAnySpelling()
     {
-        var filters = ItemFilters(new Dictionary<string, string> { ["EndAfter"] = "1", ["endbefore"] = "2", [" ENDAFTER "] = "3", ["Rarity"] = "EPIC" });
+        var filters = ItemFilters(new Dictionary<string, string> { ["EndAfter"] = "1", ["endbefore"] = "2", [" ENDAFTER "] = "3", ["Rarity"] = "EPIC" }, out _);
         Assert.That(filters.Keys, Is.EqualTo(new[] { "Rarity" }));
+    }
+
+    [Test]
+    public void QueuedBooleanOutcomeIsCaseInsensitive()
+    {
+        var items = ItemFilters(new() { ["Sold"] = "True", ["Rarity"] = "EPIC" }, out var sold);
+        Assert.That(sold, Is.True);
+        Assert.That(items.Keys, Is.EqualTo(new[] { "Rarity" }));
+    }
+
+    [Test]
+    public void RejectsUnknownExportOutcome()
+    {
+        var error = Assert.Throws<CoflnetException>(() => ItemFilters(new() { ["Sold"] = "sometimes" }, out _));
+        Assert.That(error.Slug, Is.EqualTo("invalid_filter"));
     }
 
     [Test]
