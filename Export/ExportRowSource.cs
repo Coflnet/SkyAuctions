@@ -240,14 +240,8 @@ public class MariaDbExportLive : IMariaDbAuctions
 
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<HypixelContext>();
-        var itemId = await db.Items.AsNoTracking().Where(i => i.Tag == tag).Select(i => (int?)i.Id).SingleOrDefaultAsync(ct);
-        if (itemId == null)
-            yield break;
-
-        var ended = db.Auctions.AsNoTracking()
-            .Where(a => a.ItemId == itemId.Value && a.End >= from && a.End <= upper);
-        if (sold.HasValue)
-            ended = ended.Where(a => (a.HighestBidAmount > 0) == sold.Value);
+        var items = scope.ServiceProvider.GetRequiredService<ItemDetails>();
+        var ended = EndedQuery(db.Auctions, items, tag, from, upper, sold);
         var pageQuery = ended;
         while (true)
         {
@@ -265,6 +259,14 @@ public class MariaDbExportLive : IMariaDbAuctions
             // the End bound on its own keeps the (ItemId, End) index range tight for every page
             pageQuery = ended.Where(a => a.End <= lastEnd && (a.End < lastEnd || a.Id < lastId));
         }
+    }
+
+    internal static IQueryable<SaveAuction> EndedQuery(IQueryable<SaveAuction> auctions, ItemDetails items, string tag, DateTime from, DateTime upper, bool? sold)
+    {
+        // SkyIndexer assigns ItemId through SkyItems. Check the row tag too because several tags can share an ID.
+        var itemId = items.GetItemIdForTag(tag);
+        var ended = auctions.AsNoTracking().Where(a => a.ItemId == itemId && a.Tag == tag && a.End >= from && a.End <= upper);
+        return sold.HasValue ? ended.Where(a => (a.HighestBidAmount > 0) == sold.Value) : ended;
     }
 
     /// <inheritdoc/>
