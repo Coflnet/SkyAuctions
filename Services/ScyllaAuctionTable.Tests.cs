@@ -637,6 +637,27 @@ public class ScyllaAuctionTableTests
 
     // ---------------------------------------------------------------- MariaDB query
 
+    [TestCase(true, 1)]
+    [TestCase(false, 2)]
+    [TestCase(null, 1, 2)]
+    public void EndedQueryUsesTheIndexersItemId(bool? sold, params int[] expected)
+    {
+        const string tag = "CROWN_OF_AVARICE";
+        var items = new ItemDetails(null);
+        items.TagLookup[tag] = 123;
+        var start = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var rows = new[]
+        {
+            new SaveAuction { Id = 1, ItemId = 123, Tag = tag, End = start.AddDays(1), HighestBidAmount = 500 },
+            new SaveAuction { Id = 2, ItemId = 123, Tag = tag, End = start.AddDays(2) },
+            new SaveAuction { Id = 3, ItemId = 456, Tag = tag, End = start.AddDays(3), HighestBidAmount = 500 },
+            new SaveAuction { Id = 4, ItemId = 123, Tag = "OTHER", End = start.AddDays(4), HighestBidAmount = 500 }
+        };
+
+        var result = MariaDbExportLive.EndedQuery(rows.AsQueryable(), items, tag, start, start.AddMonths(1), sold);
+        Assert.That(result.Select(a => a.Id), Is.EqualTo(expected));
+    }
+
     [Test]
     public void PlayerQueryFiltersBySellerAndLimitsByEndTime()
     {
